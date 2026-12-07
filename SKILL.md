@@ -130,11 +130,13 @@ JSON schema：
 }
 ```
 
-- `length` = 秒数 × 24（24fps 固定），会被 h3_run 吸附到 17k+5 网格（如 124 → 124）
+- `length` = 秒数 × 24（24fps 固定），会被 qwen_pipeline 吸附到 17k+5 网格（如 124 → 124）
 - `model` 默认 fl2va；**用 refs 时必填 ref2va**（`minimax_h3_ref2va_pruned_int8_convrot.safetensors`），
-  因为 ReferenceToVideo 通道需要 ref2va 权重（混合模型路线未启用）
+  因为 ReferenceToVideo 通道需要 ref2va 权重（混合模型路线未启用）。
+  直接调 h3_run 时未指定 `--model` 也会自动切换到 ref2va；qwen_pipeline 路径则需设计文件显式写明
 - refs + anchors ≤ 9 个槽位（每个锚点图也占一个 ref 槽位）
 - `first_frame`/`last_frame`/`keyframes` 走 AddGuide 锚点通道；`refs` 走 ReferenceToVideo 参考通道，两类可混用
+  （ref2va 单模型即可同时承载两个通道，无需 hybrid 合并模型）
 - 所有图片路径为绝对路径
 - `qwen_design.json` 是完整字段模板，复制后填值即可
 

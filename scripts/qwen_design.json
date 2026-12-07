@@ -1,4 +1,5 @@
 {
+  "_comment": "refs 非空时必须把 model 改成 minimax_h3_ref2va_pruned_int8_convrot.safetensors（qwen_pipeline 会硬校验报错）；直接调 h3_run 时未指定 --model 会自动切换",
   "prompt": "视频内容描述（必填）。参考图模式下用 <Picture 1> / <Picture 2> 指代对应参考图。",
   "negative": "",
   "seed": -1,

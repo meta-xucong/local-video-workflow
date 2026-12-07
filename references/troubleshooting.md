@@ -1,4 +1,4 @@
-﻿# 本地视频工作流 环境参考与故障排查
+# 本地视频工作流 环境参考与故障排查
 
 ## 本机环境拓扑
 
@@ -17,13 +17,16 @@
 
 | 组件 | 文件 | 大小 |
 |---|---|---|
-| UNET | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | 19.5GB (int8) |
+| UNET (首尾帧/默认) | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | 19.5GB (int8) |
+| UNET (参考图) | `minimax_h3_ref2va_pruned_int8_convrot.safetensors` | 19.5GB (int8) |
 | 文本编码器 | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | 14.6GB (NVFP4/AWQ) |
 | 视频 VAE | `minimax_h3_video_vae_int8_convrot.safetensors` | 2.6GB |
 | 音频 VAE | `minimax_h3_audio_vae_fp32.safetensors` | 576MB |
 | LoRA | `HMNSFW-Extreme-Realism.safetensors` | 593MB |
 
 作者参数：Euler / 18 steps / shift 12 / simple scheduler。实测 768x432/56 帧生成 16-22 秒，显存峰值约 30.5GB。
+
+**两个 UNET 的关系**：同架构同配方族（99.97% 权重相同，差异仅在后几层 `adaln_proj` 参考信号路由），每次运行只加载一个（UNETLoader `unet_name`）。ref2va 是"全集"——既吃 ReferenceToVideo 参考通道（`minimax_refs`），也吃 AddGuide 锚点通道（`minimax_keyframes`）；fl2va 只走锚点通道。**首尾帧 + 参考图混合模式 = ref2va 单模型 + ReferenceToVideo + AddGuide 链**（h3_run 的混合模式实现，e2e 已验证），不需要 hybrid 权重合并模型。h3_run 在 refs 模式未指定 `--model` 时自动切换到 ref2va。
 
 ## ⚠️ 显存互斥：H3 与本地 LLM 不能同时跑
 

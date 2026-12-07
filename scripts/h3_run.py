@@ -256,6 +256,14 @@ def apply_images(prompt, args, obj_info):
             key = 'conditioning' if 'conditioning' in d['inputs'] else 'positive'
             d['inputs'][key] = prev
 
+    # 参考通道需要 ref2va 权重: 未显式指定 --model 时自动切换 (显式指定则尊重)
+    if refs and not args.model:
+        for d in prompt.values():
+            if d['class_type'] == 'UNETLoader':
+                d['inputs']['unet_name'] = 'minimax_h3_ref2va_pruned_int8_convrot.safetensors'
+                print('ℹ️ 参考图模式: 未指定 --model, 自动切换到 ref2va '
+                      '(minimax_h3_ref2va_pruned_int8_convrot.safetensors)')
+
 def apply_overrides(prompt, args):
     for nid, data in prompt.items():
         ct, inp = data['class_type'], data['inputs']
@@ -297,7 +305,7 @@ def main():
     ap.add_argument('--lora-strength', type=float, default=None, help='LoRA 强度 model+clip 同时设置 (0-2)')
     ap.add_argument('--model', default=None,
                     help='H3 扩散模型文件名 (UNETLoader), 如 minimax_h3_ref2va_pruned_int8_convrot.safetensors; '
-                         '参考图模式需要 ref2va 模型')
+                         '参考图模式需要 ref2va 模型 (未指定时自动切换)')
     ap.add_argument('--prefix', default='H3_run', help='输出文件名前缀')
     ap.add_argument('--watch', action='store_true', help='实时显示采样进度')
     ap.add_argument('--first-frame', default=None, help='首帧图片本地路径')
