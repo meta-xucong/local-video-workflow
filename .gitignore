@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+
+# 备份与临时文件
+*.bak
+*.tmp
+*.log
+
+# 生成产物 (模型与视频不入库)
+*.safetensors
+*.mp4
+*.png

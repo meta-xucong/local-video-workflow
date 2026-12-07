@@ -1,0 +1,94 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "_meta": { "title": "Load Qwen-Image 2.1 UNet" },
+    "inputs": {
+      "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "_meta": { "title": "Load Qwen 8B Text Encoder" },
+    "inputs": {
+      "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "_meta": { "title": "Load Qwen-Image VAE" },
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "ModelSamplingFlux",
+    "_meta": { "title": "Flow Shift (Qwen-Image)" },
+    "inputs": {
+      "model": ["1", 0],
+      "max_shift": 1.15,
+      "base_shift": 0.5,
+      "width": ["12", 0],
+      "height": ["12", 0]
+    }
+  },
+  "5": {
+    "class_type": "KSampler",
+    "_meta": { "title": "KSampler" },
+    "inputs": {
+      "model": ["4", 0],
+      "seed": 42,
+      "steps": 20,
+      "cfg": 2.5,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "positive": ["6", 0],
+      "negative": ["7", 0],
+      "latent_image": ["12", 0],
+      "denoise": 1.0
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "Positive Prompt" },
+    "inputs": {
+      "clip": ["2", 0],
+      "prompt": "A cinematic post-apocalyptic cyberpunk street at night in heavy rain, neon signs reflecting in puddles, film grain, moody lighting."
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "Negative Prompt" },
+    "inputs": {
+      "clip": ["2", 0],
+      "prompt": "blurry, low quality, worst quality, jpeg artifacts, watermark, text, signature"
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "_meta": { "title": "VAE Decode" },
+    "inputs": {
+      "samples": ["5", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "12": {
+    "class_type": "EmptySD3LatentImage",
+    "_meta": { "title": "Empty Latent" },
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "_meta": { "title": "Save Image" },
+    "inputs": {
+      "images": ["8", 0],
+      "filename_prefix": "QwenImg"
+    }
+  }
+}
