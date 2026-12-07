@@ -6,6 +6,7 @@ __pycache__/
 *.bak
 *.tmp
 *.log
+*.image-stage.json
 
 # 生成产物 (模型与视频不入库)
 *.safetensors

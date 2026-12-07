@@ -83,6 +83,22 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768
 python scripts\qwen_img_run.py --design-file design.json   # CLI 参数优先
 ```
 
+### 先生成首帧再生成视频
+
+在视频设计 JSON 中设置 `"image_stage": {"prompt": "首帧画面描述", "width": 1344, "height": 768}`，让 `first_frame` 保持 `null`。省略 `image_stage` 或设为 `null` 时按普通视频流程执行。
+
+```powershell
+# 生成首帧，回召 Qwen4，并输出图片路径
+python scripts\qwen_pipeline.py --design-file .\video-design.json
+
+# 展示图片并收到用户明确确认之后，使用这张图作为 H3 首帧
+python scripts\qwen_pipeline.py --design-file .\video-design.json --confirm-image
+```
+
+等待确认时，重复执行第一条命令会显示当前待确认的图片。确认记录保存在设计文件旁。设计或图片内容有变更时，需再次运行第一条命令并确认新结果。单独生图遇到提交失败、生成失败或超时也会尝试回召 Qwen4。如果成功生成但未确认 Qwen4 回召，脚本返回 5，并打印恢复提示。
+
+离线测试命令为 `python -m unittest discover -s tests -v`。
+
 ## 2.0 新增文件
 
 | 文件 | 说明 |

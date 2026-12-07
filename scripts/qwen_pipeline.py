@@ -7,17 +7,21 @@
 调度器自动 release → h3_run → recall。
 """
 import argparse
+from contextlib import ExitStack
 import csv
+import hashlib
 import json
-import io
 import os
+from pathlib import Path
+import tempfile
 import subprocess
 import sys
 import urllib.request
 
+from qwen_img_run import recall_qwen, release_qwen
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 H3_RUN = os.path.join(HERE, 'h3_run.py')
-VRAM_SCHEDULER = os.path.join(HERE, 'vram_scheduler.py')
 COMFY_BASE = 'http://127.0.0.1:8188'
 OLLAMA_BASE = 'http://127.0.0.1:11434'
 
@@ -41,10 +45,69 @@ def ollama_processes():
             if row and row[0].lower() in names]
 
 
+def image_digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def run_image_stage(design_path, design, args, parser):
+    record_path = Path(design_path + '.image-stage.json')
+    design_hash = hashlib.sha256(json.dumps(design, sort_keys=True,
+                                            ensure_ascii=False).encode('utf-8')).hexdigest()
+    try:
+        record = json.loads(record_path.read_text(encoding='utf-8'))
+        path = Path(record['path'])
+        if (record['design_hash'] != design_hash or not path.is_absolute()
+                or image_digest(path) != record['image_hash']):
+            path = None
+    except (OSError, ValueError, KeyError, TypeError):
+        path = None
+
+    if args.confirm_image:
+        if path is None:
+            parser.error('缺少有效的待确认图片，或设计/图片有变更。请先不带 --confirm-image 运行。')
+        print(f'已确认 H3 图片: {path}', flush=True)
+        return str(path)
+
+    if path is None:
+        with ExitStack() as stack:
+            def temp_path():
+                with tempfile.NamedTemporaryFile(dir=record_path.parent, suffix='.tmp', delete=False) as f:
+                    temp = Path(f.name)
+                stack.callback(temp.unlink, missing_ok=True)
+                return temp
+
+            stage_design = temp_path()
+            result_file = temp_path()
+            stage_design.write_text(json.dumps(design['image_stage'], ensure_ascii=False),
+                                    encoding='utf-8')
+            result = subprocess.run([sys.executable, os.path.join(HERE, 'qwen_img_run.py'),
+                                     '--design-file', str(stage_design),
+                                     '--result-file', str(result_file)])
+            if result.returncode:
+                sys.exit(result.returncode)
+            try:
+                paths = json.loads(result_file.read_text(encoding='utf-8'))['paths']
+                if not isinstance(paths, list) or len(paths) != 1:
+                    raise ValueError('图片阶段须产出恰好一张图片')
+                path = Path(paths[0])
+                if not path.is_absolute() or path.suffix.lower() not in ('.png', '.jpg', '.jpeg', '.webp'):
+                    raise ValueError('需要可供 H3 使用的本地绝对图片路径')
+                record = {'path': str(path), 'design_hash': design_hash,
+                          'image_hash': image_digest(path)}
+                new_record = temp_path()
+                new_record.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+                new_record.replace(record_path)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                parser.error(f'无法保存图片确认记录: {exc}')
+
+    print(f'待确认图片（Qwen4 已回召）: {path}')
+    print(f'确认后续跑: python "{os.path.abspath(__file__)}" '
+          f'--design-file "{design_path}" --confirm-image')
+    return None
+
+
 def main():
-    if hasattr(sys.stdout, 'buffer'):
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8',
-                                      errors='replace')
     parser = argparse.ArgumentParser(
         description='Run a finalized design via VRAM scheduler (2.0).')
     parser.add_argument('--design-file', required=True,
@@ -58,6 +121,8 @@ def main():
     parser.add_argument('--no-scheduler', action='store_true',
                         help='skip VRAM scheduler (legacy 1.0 mode: assume user '
                              'already switched manually)')
+    parser.add_argument('--confirm-image', action='store_true',
+                        help='continue H3 only after the Qwen-Image stage has completed')
     args = parser.parse_args()
 
     design_path = os.path.abspath(args.design_file)
@@ -70,12 +135,26 @@ def main():
     if not isinstance(design, dict) or not isinstance(design.get('prompt'), str) \
             or not design['prompt'].strip():
         parser.error('design file must contain a non-empty string field named prompt')
+    image_stage = design.get('image_stage')
+    if image_stage is not None:
+        if (not isinstance(image_stage, dict) or not isinstance(image_stage.get('prompt'), str)
+                or not image_stage['prompt'].strip()):
+            parser.error('image_stage 必须是包含非空 prompt 的对象')
+        if args.no_scheduler:
+            parser.error('image_stage 需要自动回召，不支持 --no-scheduler')
+        if design.get('first_frame') is not None:
+            parser.error('image_stage 的产物用作首帧，请将 first_frame 留空')
+    elif args.confirm_image:
+        parser.error('--confirm-image requires image_stage in the design file')
+
     prefix = design.get('prefix', 'H3_run')
     if not isinstance(prefix, str) or not prefix.strip():
         parser.error('prefix must be a non-empty string')
 
-    command = [sys.executable, H3_RUN, '--require-ready', '--watch', '--prompt',
+    command = [sys.executable, H3_RUN, '--watch', '--prompt',
                design['prompt'], '--prefix', prefix]
+    if image_stage is None:
+        command.append('--require-ready')
     negative = design.get('negative')
     if negative is not None:
         if not isinstance(negative, str):
@@ -163,7 +242,7 @@ def main():
     # refs and anchors may be combined: refs go to ReferenceToVideo slots
     # (identity/style/scene), anchors stay on the keyframe channel. Total
     # reference slots = refs + anchor images, capped at 9.
-    anchor_count = ((1 if first_frame is not None else 0)
+    anchor_count = ((1 if first_frame is not None or image_stage is not None else 0)
                     + (1 if last_frame is not None else 0)
                     + (len(keyframes) if keyframes else 0))
     if refs and len(refs) + anchor_count > 9:
@@ -176,51 +255,29 @@ def main():
     if args.timeout is not None:
         command.extend(['--timeout', str(args.timeout)])
 
+    if image_stage is not None:
+        approved_image = run_image_stage(design_path, design, args, parser)
+        if approved_image is None:
+            return
+        command.extend(['--first-frame', approved_image])
+
     # ── 2.0: VRAM 调度器自动切换 ──────────────────────
     if not args.no_scheduler:
-        # 检查 ComfyUI 是否可达 (调度器需要它)
-        comfyui_ready = service_ready(COMFY_BASE, '/system_stats')
-        if not comfyui_ready:
+        if image_stage is None and not service_ready(COMFY_BASE, '/system_stats'):
             print('❌ ComfyUI 未运行 (8188)。请先启动:')
             print('   schtasks /Run /TN "ComfyUI_H3"')
             sys.exit(2)
-
-        # Step 1: release — 卸载 qwen4, 让出显存
-        print('=' * 50)
-        print('  VRAM Scheduler: release (卸载 qwen4)')
-        print('=' * 50)
-        release_result = subprocess.run(
-            [sys.executable, VRAM_SCHEDULER, 'release'],
-            capture_output=False, timeout=60)
-        if release_result.returncode not in (0, 1):
-            print(f'⚠️  release 返回 {release_result.returncode}, 继续 ...')
-        print()
-
-        # Step 2: 执行 h3_run.py (提交 + 轮询 + 输出)
-        print('=' * 50)
-        print(f'  执行设计: {design_path}')
-        print('=' * 50)
-        result = subprocess.run(command)
-        gen_rc = result.returncode
-        print()
-
-        # Step 3: recall — 回召 qwen4 (无论成功失败都回召)
-        print('=' * 50)
-        print('  VRAM Scheduler: recall (回召 qwen4)')
-        print('=' * 50)
-        recall_result = subprocess.run(
-            [sys.executable, VRAM_SCHEDULER, 'recall'],
-            capture_output=False, timeout=180)
-        if recall_result.returncode not in (0, 1):
-            print(f'⚠️  recall 返回 {recall_result.returncode}')
-        print()
-
-        if gen_rc:
-            print(f'❌ 生成失败 (exit {gen_rc}), qwen4 已回召')
-            sys.exit(gen_rc)
-
-        print('✅ 生成完成, qwen4 已回召')
-        sys.exit(0)
+        try:
+            if not release_qwen():
+                print('❌ Qwen4 release 失败')
+                sys.exit(1)
+            print(f'执行 H3 设计: {design_path}', flush=True)
+            gen_rc = subprocess.run(command).returncode
+        finally:
+            recalled = recall_qwen()
+            if not recalled:
+                print('❌ 未确认 Qwen4 已回召，请检查 8199 控制台')
+        sys.exit(gen_rc or (0 if recalled else 5))
 
     # ── 1.0 兼容模式: 用户已手动切换 ──────────────────
     else:
@@ -239,4 +296,6 @@ def main():
 
 
 if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
     main()
