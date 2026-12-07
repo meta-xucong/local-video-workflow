@@ -1,3 +1,8 @@
+---
+name: local-video-workflow
+description: 通过本地 ComfyUI 生成 MiniMax H3 视频与 Qwen-Image 2.1 图片，支持文生视频、首尾帧、关键帧、参考图与混合双通道模式，含显存调度和 GPU 切换控制台。用户要求本地生成/重生成视频或图片、跑 H3 或 Qwen-Image 工作流、指定首尾帧或参考图时使用。
+---
+
 # 本地视频工作流 — MiniMax H3 + Qwen-Image
 
 通过本地 ComfyUI 生成 MiniMax H3 视频。支持文生视频、首尾帧、关键帧、参考图模式。
