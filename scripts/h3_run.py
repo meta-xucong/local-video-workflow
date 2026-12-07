@@ -148,7 +148,8 @@ def apply_images(prompt, args, obj_info):
     - 锚点类 (首帧/尾帧/关键帧): 统一走 MiniMaxH3AddGuide 链, 链尾接 BasicGuider
       (first_frame=frame_idx 0, last_frame=末帧, 其余关键帧按 frame_idx 串联)
     - 参考类 (refs): 替换为 MiniMaxH3ReferenceToVideo, prompt 用 <Picture i> 指代;
-      其 conditioning 接管 guider 的 positive, latent 仍由保留的 ImageToVideo 提供
+      其 conditioning 接管 guider 的 positive, latent 链 (latent/latent_image) 一并重接,
+      保留的 ImageToVideo 随即删除 (官方 multiframe_reference 模板接线)
     两类同时给时: 参考图进 ref 槽位 (身份/风格/场景), 锚点类仍走 AddGuide 通道。
     参考图总数 = refs + 锚点类图片数 (每个锚点图也占一个 ref 槽位), 上限 9。"""
     if not (args.first_frame or args.last_frame or args.keyframe or args.ref):
@@ -179,7 +180,8 @@ def apply_images(prompt, args, obj_info):
     # 所有锚点图 (首帧/尾帧/关键帧) 统一走 AddGuide 链:
     #   positive = [h3id, 0] (ImageToVideo conditioning), latent = [h3id, 1]
     # 参考通道: ReferenceToVideo 纯 ref 槽位 (身份/风格/场景), 无 first/last_frame,
-    # 其 conditioning 经下游重连接管 guider 的 positive; latent 仍由 ImageToVideo 提供
+    # 其 conditioning + latent 链经下游重连接管 guider 的 positive 与采样 latent,
+    # 保留的 ImageToVideo 随即删除
     anchor_specs = []
     if args.first_frame:
         anchor_specs.append((args.first_frame, 0))
@@ -211,26 +213,20 @@ def apply_images(prompt, args, obj_info):
             inputs[key] = load(path)
         ref_nid = new_id()
         prompt[ref_nid] = {'class_type': 'MiniMaxH3ReferenceToVideo', 'inputs': inputs}
-        # 下游重连: conditioning 类输入 (positive/conditioning) 改指向 ReferenceToVideo;
-        # latent 链按模式处理:
-        #   混合模式 -> AddGuide 的 latent 也接 ReferenceToVideo (官方 multiframe_reference
-        #               模板接线; ImageToVideo 的 latent 缺少 ref 信息, DiT 会 shape 崩溃)
-        #   纯参考模式 -> latent 链一并重接 (ImageToVideo 即将删除, 否则悬空)
+        # 下游重连: conditioning 类输入 (positive/conditioning) 与 latent 链
+        # (latent/latent_image) 一律改指向 ReferenceToVideo —— 官方 multiframe_reference
+        # 模板接线: ref 模式下 ReferenceToVideo 是唯一 conditioning + latent 来源,
+        # 保留的 ImageToVideo 随即删除 (AddGuide 的 latent 也接 ReferenceToVideo,
+        # 否则 DiT 收到缺 ref 信息的 latent 会 shape 崩溃)
         for nid, d in prompt.items():
             for k, v in d['inputs'].items():
                 if isinstance(v, list) and len(v) == 2 and v[0] == h3id:
                     if k in ('positive', 'conditioning'):
                         d['inputs'][k] = [ref_nid, v[1]]
-        if not anchor_specs:
-            # 纯参考模式: latent 链也重接, 然后删除 ImageToVideo
-            for nid, d in prompt.items():
-                for k, v in d['inputs'].items():
-                    if isinstance(v, list) and len(v) == 2 and v[0] == h3id:
-                        if k == 'latent':
-                            d['inputs'][k] = [ref_nid, v[1]]
-            del prompt[h3id]
-            h3id, h = ref_nid, prompt[ref_nid]['inputs']
-        # 混合模式: h 保持 ImageToVideo (锚点通道), ref_nid 已建好
+                    elif k in ('latent', 'latent_image'):
+                        d['inputs'][k] = [ref_nid, v[1]]
+        del prompt[h3id]
+        h3id, h = ref_nid, prompt[ref_nid]['inputs']
 
     if anchor_specs:
         length = h['length']
@@ -265,8 +261,8 @@ def apply_overrides(prompt, args):
         ct, inp = data['class_type'], data['inputs']
         if ct in ('MiniMaxH3ImageToVideo', 'MiniMaxH3ReferenceToVideo'):
             if args.prompt:    inp['prompt'] = args.prompt
-            if args.width:     inp['width'] = args.width
-            if args.height:    inp['height'] = args.height
+            if args.width:     inp['width'] = (args.width + 31) // 32 * 32
+            if args.height:    inp['height'] = (args.height + 31) // 32 * 32
             if args.length:    inp['length'] = args.length
         elif ct == 'LoraLoader':
             if args.lora_strength is not None:
@@ -291,8 +287,8 @@ def main():
                     help='负面提示词 (H3 无独立负面节点, 以 "\\n\\n--\\n\\n" 段追加到 prompt 末尾)')
     ap.add_argument('--require-ready', action='store_true',
                     help='服务未就绪时退出，不自动启动 ComfyUI')
-    ap.add_argument('--width', type=int, default=None, help='宽度 (默认 768)')
-    ap.add_argument('--height', type=int, default=None, help='高度 (默认 432)')
+    ap.add_argument('--width', type=int, default=None, help='宽度 (默认 768, 自动吸附到 32 的倍数)')
+    ap.add_argument('--height', type=int, default=None, help='高度 (默认 432, 自动吸附到 32 的倍数)')
     ap.add_argument('--length', type=int, default=None, help='帧数 (默认 56 = 2.3s@24fps)')
     ap.add_argument('--seed', type=int, default=None)
     ap.add_argument('--steps', type=int, default=None, help='采样步数 (默认 18)')
