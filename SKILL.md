@@ -24,7 +24,9 @@ RTX 5090 32GB 显存，两个模型不能同时驻留：
 | MiniMax H3 全套 (ComfyUI) | ~25–30 GB | 视频生成 |
 | Qwen-Image 2.1 全套 (ComfyUI) | ~20–23 GB | 图片生成 |
 
-**调度器做的事**：ComfyUI 空闲 → 自动卸载 qwen4 → 提交工作流 → 等待完成 → 自动回召 qwen4。
+**调度器做的事**：拿到跨进程 GPU 锁 → 确认 ComfyUI 空闲或离线 → 验证 Ollama 卸载 → 启动/确认 ComfyUI → 提交并等待本次任务终态 → 确认队列空闲、停止受管 ComfyUI → 验证 Qwen4 回召。
+
+**守卫只读**：8199 轮询只报告潜在共存或未知，不停进程、不启动服务、不回召模型。技能与控制台的显式切换共享同一把锁；忙、未知或无法验证时，不抢占。不要在生成期间直接启动服务、从原生 ComfyUI 页面插队或向 Ollama 发送新推理；这些入口不受共享锁约束。
 
 ---
 
@@ -39,7 +41,7 @@ RTX 5090 32GB 显存，两个模型不能同时驻留：
 │  ③ 执行 .cmd → vram_scheduler.py run               │
 │     └─ release (卸载 qwen4)                         │
 │     └─ submit (提交工作流到 ComfyUI)                │
-│     └─ wait (轮询队列直到空闲)                      │
+│     └─ wait (确认本次 prompt ID 终态)              │
 │     └─ recall (回召 qwen4, keep_alive=30m)          │
 │  ④ 分析结果, 继续对话                               │
 └─────────────────────────────────────────────────────┘
@@ -158,12 +160,7 @@ python scripts\vram_scheduler.py run --workflow <api格式.json>
 # 日常生成走方式 A (qwen_pipeline → h3_run 内部完成 UI→API 转换 + 参数覆盖)
 ```
 
-**调度器内部流程**：
-
-1. **release** — `ollama stop qwen4-uncensored` → 轮询 `/api/ps` 确认卸载
-2. **submit** — POST `/prompt` → 拿到 prompt_id
-3. **wait** — 轮询 `/queue` 直到 `queue_running` + `queue_pending` 均为空
-4. **recall** — `/api/generate` 触发加载 → 轮询 `/api/ps` 确认 qwen4 回到显存
+在同一 GPU 锁内执行上述切换。未确认提交结果、生成仍在进行、队列未知或无法确认受管服务已停止时，不自动回召；先检查 8199 与 ComfyUI，再显式恢复。不要用分开的 release、提交、recall 命令代替一次完整生成事务。
 
 #### 视频需要先生成图片时
 
@@ -190,7 +187,7 @@ python scripts\qwen_img_run.py --design-file design.json
 python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --steps 28 --cfg 3.0
 ```
 
-- 内置 release（卸载 qwen4）→ 提交 → 轮询 → recall（回召 qwen4），`--no-scheduler` 跳过
+- 采用同一调度事务；`--no-scheduler` 只跳过换模，仍要求 ComfyUI 队列空闲、Ollama 未驻留且获得共享锁
 - 默认模型 `qwen_image_2.1_int8_convrot.safetensors` + `qwen3vl_8b_int8_convrot` CLIP + `qwen_image_2.1_vae_bf16` VAE
 - 输出在 `output/QwenImg_*.png`，路径由脚本打印
 - 8199 控制台的「切到 Qwen-Image 2.1」按钮只负责把 GPU 让给 ComfyUI；图片提交由本脚本完成
@@ -206,7 +203,7 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --ste
 | 按钮 | POST 路由 | 物理动作 | 用途 |
 |---|---|---|---|
 | 切到 Qwen4 | `/api/switch/qwen` | 停 ComfyUI → 起 Ollama → 预热加载 qwen4 (keep_alive 2h) | 设计/对话 |
-| 切到 ComfyUI (H3) | `/api/switch/comfyui` | 停 Ollama → 计划任务拉起 ComfyUI_H3 → 等 8188 就绪 | 视频生成 |
+| 切到 ComfyUI (H3) | `/api/switch/comfyui` | 验证卸载 Ollama 模型（保留服务）→ 拉起/确认 ComfyUI_H3 | 视频生成 |
 | 切到 Qwen-Image 2.1 | `/api/switch/qwenimage` | 同上（与 H3 共用同一 ComfyUI 实例，仅语义不同） | 图片生成 |
 
 ### API 路由
@@ -216,7 +213,7 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --ste
 | `GET /` | 控制台页面（深色主题，3s 自动刷新） |
 | `GET /api/status` | 模式 / 服务健康 / 显存 / 队列 / `comfyui_ready` / `gpu_free` |
 | `GET /api/switch/log` | 切换日志（最近 20 条，含时间戳与错误级别） |
-| `POST /api/switch/{qwen,comfyui,qwenimage}` | 同步切换（409 = 已有切换进行中） |
+| `POST /api/switch/{qwen,comfyui,qwenimage}` | 同步切换（409 = 锁被占用或队列繁忙；队列未知时拒绝） |
 
 ### 手动恢复流程（意外时）
 
@@ -238,10 +235,10 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --ste
 |---|---|---|
 | `status` | 打印 GPU/Ollama/ComfyUI 状态快照 | 0 |
 | `release` | 卸载 Ollama 模型 | 0 成功 / 1 失败 |
-| `recall` | 回召模型到显存 | 0 成功 / 1 失败 |
-| `submit --workflow <path>` | 提交 API 格式工作流 | 0 成功 / 1 提交失败 / 2 服务不可达 |
+| `recall` | 安全停止受管 ComfyUI 后回召 | 0 确认成功 / 非零未确认 |
+| `submit --workflow <path>` | 独立提交已停用，改用 `run` | 1 |
 | `wait --timeout <sec>` | 等待队列空闲 | 0 空闲 / 3 超时 |
-| `run --workflow <path>` | release + submit + wait + recall | 综合 |
+| `run --workflow <path>` | 在同一锁内切换、生成和回召 | 0 成功 / 非零异常 |
 
 ### 环境变量
 
@@ -260,12 +257,11 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --ste
 
 | 场景 | 行为 |
 |---|---|
-| Ollama 未运行 | release 跳过（无显存占用），recall 时自动 `ollama serve` |
-| qwen4 未加载 | release 跳过，recall 正常加载 |
-| ComfyUI 未运行 | submit 报错 exit 2；recall 不受影响 |
-| wait 超时 | 打印警告，继续 recall（不阻塞） |
-| recall 超时 | 120s 内未确认加载，打印警告但继续 |
-| ComfyUI 崩溃 | h3_run.py exit 3（轮询失败 >5min），重启计划任务 |
+| Ollama 已确认离线 | 可跳过卸载；回召可启动本机 Ollama |
+| ComfyUI 已确认离线 | 受管实例可自动启动；不因 HTTP 超时判离线 |
+| 队列忙碌/未知或 GPU 锁被占用 | 拒绝切换，不终止任务 |
+| 生成超时、提交或终态不明 | 保留现场，不自动回召 |
+| 回召超时 | 非零退出，不声称回召成功 |
 
 ---
 
@@ -301,7 +297,7 @@ python "$env:USERPROFILE\.dsh\skills\local-video-workflow\scripts\vram_scheduler
 
 - **DSH 沙箱进程可见性**：DSH 回合内 `tasklist` 只列本回合进程树，查不到外部服务。用端口/HTTP 检查（`netstat -ano`、`/api/version`、`/api/status`）
 - **gpu_console_launch.bat**：ASCII-only（CP936 代码页），用 `schtasks /Run /TN "GPU_Console"` 启动（脱离 DSH Job Object）；`gpu_console_launch.bat browser` 额外走 `rundll32 url.dll` 触发默认浏览器处理器（In-App Sidebar 偏好时落到右侧面板），系统浏览器兜底
-- **控制台升级同步**：`GPU_Console` 任务指向安装目录的脚本；改完 v2 工作区脚本后要复制到 `C:\Users\Administrator\.dsh\skills\local-video-workflow\scripts\` 并 `schtasks /End` + `/Run` 重启
+- **控制台升级同步**：同时部署全部协调/调度脚本，确认无任务后重启 `GPU_Console`；不要单独替换控制台脚本。
 - **右侧浏览器无 agent 工具**：打开靠聊天链接（In-App Sidebar 偏好）或用户 Ctrl+T / 地址栏；agent 无法程序化打开标签页
 - **两套 ComfyUI 安装**共享 `ComfyUI-Shared\models\`，同时运行会双重加载模型——建议只开一个实例
-- **Ollama keep_alive**：`ollama stop` 卸载后服务仍在，下个请求自动重新加载。要真正让出显存必须 `ollama stop`（不是 `keep_alive:0`）
+- **Ollama keep_alive**：`ollama stop` 卸载后服务仍在，下个请求自动重新加载。本技能发送卸载请求后通过 `/api/ps` 验证，无需关闭服务
