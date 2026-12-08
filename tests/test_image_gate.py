@@ -14,56 +14,14 @@ import qwen_pipeline as pipeline
 
 
 class ImageRecallTests(unittest.TestCase):
-    def run_image(self, generation_error=None, recalled=True, extra_args=()):
-        events = []
-
-        def generate(args, prompt):
-            events.append('generate')
-            self.assertEqual(prompt['6']['inputs']['text'], 'test')
-            self.assertEqual(prompt['4']['inputs']['width'], 1024)
-            if generation_error is not None:
-                raise SystemExit(generation_error)
-            return [('frame.png', '', 'output')]
-
-        with patch.object(sys, 'argv', ['qwen_img_run.py', '--prompt', 'test', *extra_args]), \
-                patch.object(image, 'ensure_service'), \
-                patch.object(image, 'release_qwen', side_effect=lambda: events.append('release') or True), \
-                patch.object(image, 'generate', side_effect=generate), \
-                patch.object(image, 'recall_qwen', side_effect=lambda: events.append('recall') or recalled), \
-                patch.object(image, 'report_image', side_effect=lambda _: events.append('report') or ['frame.png']), \
-                contextlib.redirect_stdout(io.StringIO()):
-            if generation_error is not None:
-                with self.assertRaises(SystemExit) as error:
-                    image.main()
-                code = error.exception.code
-            else:
-                code = image.main()
-        return code, events
-
-    def test_image_printed_after_recall(self):
-        self.assertEqual(self.run_image(), (0, ['release', 'generate', 'recall', 'report']))
-
-    def test_recall_on_failure_and_timeout(self):
-        for code in (1, 4):
-            with self.subTest(code=code):
-                self.assertEqual(self.run_image(code), (code, ['release', 'generate', 'recall']))
-
-    def test_recall_failure_is_not_success(self):
-        self.assertEqual(self.run_image(recalled=False)[0], 5)
-
-    def test_manual_mode_skips_scheduler(self):
-        self.assertEqual(self.run_image(extra_args=['--no-scheduler']), (0, ['generate', 'report']))
-
-    def test_recall_does_not_unload_a_busy_queue(self):
-        for pending in ([], ['another-job']):
-            with self.subTest(pending=pending), \
-                    patch.object(image, 'get', return_value={'queue_running': [], 'queue_pending': pending}), \
-                    patch.object(image, 'post') as post, \
-                    patch.object(image.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')) as run, \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertTrue(image.recall_qwen())
-                self.assertEqual(post.call_count, 0 if pending else 1)
-                self.assertEqual(run.call_args.args[0][-1], 'recall')
+    def test_image_is_reported_only_when_transaction_succeeds(self):
+        for code in (0, 4, 5, 6):
+            with self.subTest(code=code), \
+                    patch.object(sys, 'argv', ['image', '--prompt', 'test']), \
+                    patch.object(image, 'run_render', return_value=([('a.png', '', 'output')], code)), \
+                    patch.object(image, 'report_image', return_value=['a.png']) as report:
+                self.assertEqual(image.main(), code)
+                self.assertEqual(report.call_count, int(code == 0))
 
 
 class PipelineGateTests(unittest.TestCase):
@@ -102,9 +60,6 @@ class PipelineGateTests(unittest.TestCase):
     def run_pipeline(self, *flags):
         with patch.object(sys, 'argv', ['qwen_pipeline.py', '--design-file', str(self.design_path), *flags]), \
                 patch.object(pipeline.subprocess, 'run', side_effect=self.run_command), \
-                patch.object(pipeline, 'release_qwen', side_effect=lambda: self.events.append('release') or True), \
-                patch.object(pipeline, 'recall_qwen', side_effect=lambda: self.events.append('recall') or True), \
-                patch.object(pipeline, 'service_ready', return_value=True), \
                 contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
             try:
                 pipeline.main()
@@ -121,7 +76,7 @@ class PipelineGateTests(unittest.TestCase):
         self.assertEqual(self.run_pipeline()[0], 0)
         self.assertEqual(self.events, ['image'])
         self.assertEqual(self.run_pipeline('--confirm-image')[0], 0)
-        self.assertEqual(self.events, ['image', 'release', 'h3', 'recall'])
+        self.assertEqual(self.events, ['image', 'h3'])
 
     def test_changed_design_or_image_requires_new_review(self):
         self.run_pipeline()
@@ -144,4 +99,4 @@ class PipelineGateTests(unittest.TestCase):
         self.design['image_stage'] = None
         self.write_design()
         self.assertEqual(self.run_pipeline()[0], 0)
-        self.assertEqual(self.events, ['release', 'h3', 'recall'])
+        self.assertEqual(self.events, ['h3'])

@@ -8,7 +8,6 @@
 """
 import argparse
 from contextlib import ExitStack
-import csv
 import hashlib
 import json
 import os
@@ -16,33 +15,9 @@ from pathlib import Path
 import tempfile
 import subprocess
 import sys
-import urllib.request
-
-from qwen_img_run import recall_qwen, release_qwen
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 H3_RUN = os.path.join(HERE, 'h3_run.py')
-COMFY_BASE = 'http://127.0.0.1:8188'
-OLLAMA_BASE = 'http://127.0.0.1:11434'
-
-
-def service_ready(url, endpoint, timeout=4):
-    try:
-        request = urllib.request.Request(url + endpoint)
-        with urllib.request.urlopen(request, timeout=timeout):
-            return True
-    except Exception:
-        return False
-
-
-def ollama_processes():
-    """1.0 兼容: 检查 Ollama 进程 (仅 --no-scheduler 模式使用)"""
-    result = subprocess.run(['tasklist', '/FO', 'CSV', '/NH'],
-                            capture_output=True, timeout=15, check=True)
-    output = result.stdout.decode('utf-8', errors='replace')
-    names = {'ollama.exe', 'ollama app.exe', 'llama-server.exe'}
-    return [row[0] for row in csv.reader(output.splitlines())
-            if row and row[0].lower() in names]
 
 
 def image_digest(path):
@@ -153,8 +128,6 @@ def main():
 
     command = [sys.executable, H3_RUN, '--watch', '--prompt',
                design['prompt'], '--prefix', prefix]
-    if image_stage is None:
-        command.append('--require-ready')
     negative = design.get('negative')
     if negative is not None:
         if not isinstance(negative, str):
@@ -261,38 +234,10 @@ def main():
             return
         command.extend(['--first-frame', approved_image])
 
-    # ── 2.0: VRAM 调度器自动切换 ──────────────────────
-    if not args.no_scheduler:
-        if image_stage is None and not service_ready(COMFY_BASE, '/system_stats'):
-            print('❌ ComfyUI 未运行 (8188)。请先启动:')
-            print('   schtasks /Run /TN "ComfyUI_H3"')
-            sys.exit(2)
-        try:
-            if not release_qwen():
-                print('❌ Qwen4 release 失败')
-                sys.exit(1)
-            print(f'执行 H3 设计: {design_path}', flush=True)
-            gen_rc = subprocess.run(command).returncode
-        finally:
-            recalled = recall_qwen()
-            if not recalled:
-                print('❌ 未确认 Qwen4 已回召，请检查 8199 控制台')
-        sys.exit(gen_rc or (0 if recalled else 5))
-
-    # ── 1.0 兼容模式: 用户已手动切换 ──────────────────
-    else:
-        running = ollama_processes()
-        ollama_ready = service_ready(OLLAMA_BASE, '/api/version')
-        comfyui_ready = service_ready(COMFY_BASE, '/system_stats')
-        if running or ollama_ready or not comfyui_ready:
-            print('Execution stopped. Confirm Ollama/Qwen is stopped and ComfyUI is ready')
-            print('in the 8199 console, select the AISelf model in DSH, then enter 继续.')
-            sys.exit(10)
-
-        print(f'Running approved design from {design_path}')
-        result = subprocess.run(command)
-        if result.returncode:
-            sys.exit(result.returncode)
+    if args.no_scheduler:
+        command.append('--no-scheduler')
+    print(f'执行 H3 设计: {design_path}', flush=True)
+    sys.exit(subprocess.run(command).returncode)
 
 
 if __name__ == '__main__':

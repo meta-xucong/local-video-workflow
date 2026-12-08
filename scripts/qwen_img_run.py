@@ -28,18 +28,16 @@ import argparse
 from urllib.parse import quote
 import json
 import os
-import subprocess
 import sys
 import time
 import urllib.request
 import urllib.error
 
-BASE = os.environ.get('COMFYUI_URL', 'http://127.0.0.1:8188')
+from gpu_coordination import COMFY_URL as BASE, open_api
+from gpu_render import check_submit, run_render
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WF_PATH = os.path.join(SKILL_DIR, 'assets', 'QwenImage_workflow.json')
-TASK_NAME = 'ComfyUI_H3'
 OUTPUT_DIR = r'D:/Comfy-Desktop/ComfyUI-Installs/ComfyUI (1)/ComfyUI/output'
-VRAM_SCHEDULER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vram_scheduler.py')
 
 # 默认模型/CLIP/VAE (与 QwenImage_workflow.json 一致)
 DEFAULT_UNET = 'qwen_image_2.1_int8_convrot.safetensors'
@@ -49,38 +47,8 @@ DEFAULT_NEG = 'blurry, low quality, worst quality, jpeg artifacts, watermark, te
 
 
 def get(url, timeout=15):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+    with open_api(url, timeout=timeout) as r:
         return json.loads(r.read().decode('utf-8'))
-
-
-def post(url, payload, timeout=30):
-    data = json.dumps(payload).encode('utf-8')
-    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        body = r.read()
-        return json.loads(body) if body else {}
-
-
-def service_ready():
-    try:
-        get(f'{BASE}/system_stats', timeout=4)
-        return True
-    except Exception:
-        return False
-
-
-def ensure_service():
-    if service_ready():
-        return
-    print('ComfyUI 未运行，通过计划任务启动...')
-    subprocess.run(['schtasks', '/Run', '/TN', TASK_NAME], capture_output=True, timeout=15)
-    for i in range(60):
-        time.sleep(3)
-        if service_ready():
-            print(f'✅ ComfyUI 就绪 ({(i+1)*3}s)')
-            return
-    print('❌ ComfyUI 启动超时（180s）')
-    sys.exit(2)
 
 
 def find_image(entry):
@@ -107,40 +75,6 @@ def report_image(fi):
         print(f'   在线: {BASE}/view?filename={quote(fn)}'
               f'&subfolder={quote(sub)}&type={typ}')
     return paths
-
-
-def recall_qwen():
-    # ComfyUI retains models after a job. Free them only when its queue is idle.
-    try:
-        queue = get(f'{BASE}/queue', timeout=5)
-        if queue.get('queue_running') == [] and queue.get('queue_pending') == []:
-            post(f'{BASE}/free', {'unload_models': True, 'free_memory': True}, timeout=5)
-    except Exception as exc:
-        print(f'⚠️ ComfyUI 显存清理异常: {exc}')
-    if os.path.isfile(VRAM_SCHEDULER):
-        print('\n🔄 VRAM 调度: 回召 qwen4 ...')
-        try:
-            result = subprocess.run([sys.executable, VRAM_SCHEDULER, 'recall'],
-                                    capture_output=True, timeout=260)
-            if result.returncode:
-                print(f'⚠️ qwen4 recall 返回 {result.returncode}')
-            for output in (result.stdout, result.stderr):
-                if output:
-                    print(output.decode('utf-8', errors='replace'))
-            return result.returncode == 0
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f'⚠️ qwen4 recall 异常: {exc}')
-    return False
-
-
-def release_qwen():
-    print('🔄 VRAM 调度: 卸载 qwen4 ...')
-    try:
-        result = subprocess.run([sys.executable, VRAM_SCHEDULER, 'release'], timeout=75)
-        return result.returncode == 0
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f'❌ qwen4 release 异常: {exc}')
-        return False
 
 
 def build_prompt(args):
@@ -228,31 +162,13 @@ def main():
     if type(args.timeout) is not int or args.timeout <= 0:
         ap.error('timeout 必须为正整数')
 
-    # 服务检查
-    if args.require_ready and not service_ready():
-        print('❌ ComfyUI 尚未就绪')
-        return 2
-
-    scheduled = not args.no_scheduler
-    if scheduled and not os.path.isfile(VRAM_SCHEDULER):
-        print('❌ 找不到 VRAM 调度器')
-        return 1
     prompt = build_prompt(args)
-    try:
-        if scheduled and not release_qwen():
-            print('❌ Qwen4 release 失败')
-            return 1
-        if not args.require_ready:
-            ensure_service()
-        images = generate(args, prompt)
-    finally:
-        recalled = not scheduled or recall_qwen()
-        if not recalled:
-            print('❌ 未确认 Qwen4 已回召，请检查 8199 控制台')
-
+    images, code = run_render(lambda: generate(args, prompt),
+                              scheduled=not args.no_scheduler,
+                              require_ready=args.require_ready)
+    if code:
+        return code
     paths = report_image(images)
-    if not recalled:
-        return 5
     if not paths:
         print('❌ ComfyUI 没有返回已保存的图片')
         return 1
@@ -267,19 +183,20 @@ def generate(args, prompt):
     print(f"尺寸: {args.width or 1024}x{args.height or 1024}  steps: {args.steps or 20}  cfg: {args.cfg or 2.5}")
     print(f"模型: {args.unet or DEFAULT_UNET}")
 
+    check_submit()
     payload = json.dumps({'prompt': prompt, 'client_id': 'qwen-img-run'}).encode('utf-8')
     req = urllib.request.Request(f'{BASE}/prompt', data=payload,
                                  headers={'Content-Type': 'application/json'})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_api(req, timeout=30) as resp:
             result = json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         print(f'\n❌ HTTP {e.code}:')
         print(e.read().decode('utf-8', errors='replace')[:1500])
-        sys.exit(1)
-    if 'prompt_id' not in result:
+        sys.exit(1 if e.code in (400, 422) else 4)
+    if not isinstance(result, dict) or not isinstance(result.get('prompt_id'), str) or not result['prompt_id']:
         print('❌ 提交失败:', json.dumps(result, ensure_ascii=False)[:800])
-        sys.exit(1)
+        sys.exit(4)
     pid = result['prompt_id']
     print(f'\n✅ 已受理  prompt_id={pid}\n⏳ 生成中...')
 

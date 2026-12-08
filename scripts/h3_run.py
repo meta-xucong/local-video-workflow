@@ -18,12 +18,11 @@ MiniMax H3 会话直控生成脚本
 退出码: 0 成功 / 2 服务无法启动（--require-ready 下表示服务未就绪）
         / 1 提交失败 / 3 服务崩溃 / 4 超时
 """
-import json, urllib.request, urllib.error, time, sys, argparse, io, os, subprocess
-
-BASE = 'http://127.0.0.1:8188'
+import json, urllib.request, urllib.error, time, sys, argparse, os
+from gpu_coordination import COMFY_URL as BASE, open_api
+from gpu_render import check_submit, run_render
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WF_PATH = os.path.join(SKILL_DIR, 'assets', 'H3_with_lora_workflow.json')
-TASK_NAME = 'ComfyUI_H3'
 OUTPUT_DIR = r'D:/Comfy-Desktop/ComfyUI-Installs/ComfyUI (1)/ComfyUI/output'
 
 CONNECTABLE = ('MODEL','CLIP','VAE','IMAGE','AUDIO','LATENT','CONDITIONING','VIDEO',
@@ -31,7 +30,7 @@ CONNECTABLE = ('MODEL','CLIP','VAE','IMAGE','AUDIO','LATENT','CONDITIONING','VID
                'CONTROL_NET','UPSCALE_MODEL','CLIP_VISION_OUTPUT','AUDIO_ENCODER')
 
 def get(url, timeout=15):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+    with open_api(url, timeout=timeout) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def find_video(entry):
@@ -52,28 +51,6 @@ def report_video(fv):
         print(f'   本地: {OUTPUT_DIR}/{sub}/{fn}'.replace('//', '/'))
         print(f'   在线: {BASE}/view?filename={urllib.request.quote(fn)}'
               f'&subfolder={urllib.request.quote(sub)}&type={typ}')
-
-def service_ready():
-    try:
-        get(f'{BASE}/system_stats', timeout=4)
-        return True
-    except Exception:
-        return False
-
-def ensure_service():
-    """服务不通则通过无触发器计划任务启动（脱离会话托管），等待就绪"""
-    if service_ready():
-        return
-    print('ComfyUI 未运行，通过计划任务启动...')
-    subprocess.run(['schtasks', '/Run', '/TN', TASK_NAME],
-                   capture_output=True, timeout=15)
-    for i in range(60):
-        time.sleep(3)
-        if service_ready():
-            print(f'✅ ComfyUI 就绪 ({(i+1)*3}s)')
-            return
-    print('❌ ComfyUI 启动超时（180s）。检查 comfyui_task.log 或手动运行: schtasks /Run /TN "ComfyUI_H3"')
-    sys.exit(2)
 
 def ui_to_api(wf, obj_info):
     """UI 格式工作流 -> ComfyUI API prompt 格式
@@ -140,7 +117,7 @@ def upload_image(path):
            f'true\r\n--{boundary}--\r\n').encode('utf-8')
     req = urllib.request.Request(f'{BASE}/upload/image', data=body,
                                  headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with open_api(req, timeout=60) as resp:
         return json.loads(resp.read().decode('utf-8'))['name']
 
 def apply_images(prompt, args, obj_info):
@@ -316,17 +293,16 @@ def main():
                     help='场景参考图本地路径, 可重复 (最多 9 张; 可与首尾帧/关键帧混用)')
     ap.add_argument('--timeout', type=int, default=7200,
                     help='生成轮询超时 (默认 7200s; 1080p/240 帧实测约 47 分钟)')
+    ap.add_argument('--no-scheduler', action='store_true', help='不自动换模，但仍检查 GPU 互斥')
     args = ap.parse_args()
+    if args.timeout <= 0:
+        ap.error('timeout 必须为正整数')
+    _, code = run_render(lambda: generate(args), scheduled=not args.no_scheduler,
+                         require_ready=args.require_ready)
+    return code
 
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
-    if args.require_ready:
-        if not service_ready():
-            print('❌ ComfyUI 尚未就绪；请使用 8199 控制台完成手动切换。')
-            sys.exit(2)
-    else:
-        ensure_service()
-
+def generate(args):
     with open(WF_PATH, encoding='utf-8') as f:
         wf = json.load(f)
     obj_info = get(f'{BASE}/object_info')
@@ -367,23 +343,25 @@ def main():
         elif d['class_type'] == 'RandomNoise':
             print(f"seed: {d['inputs']['noise_seed']}")
 
+    check_submit()
     payload = json.dumps({'prompt': prompt, 'client_id': 'h3-skill'}).encode('utf-8')
     req = urllib.request.Request(f'{BASE}/prompt', data=payload,
                                  headers={'Content-Type': 'application/json'})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_api(req, timeout=30) as resp:
             result = json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         print(f'\n❌ HTTP {e.code}:')
         print(e.read().decode('utf-8', errors='replace')[:1500])
-        sys.exit(1)
-    if 'prompt_id' not in result:
+        sys.exit(1 if e.code in (400, 422) else 4)
+    if not isinstance(result, dict) or not isinstance(result.get('prompt_id'), str) or not result['prompt_id']:
         print('❌ 提交失败:', json.dumps(result, ensure_ascii=False)[:800])
-        sys.exit(1)
+        sys.exit(4)
     pid = result['prompt_id']
     print(f'\n✅ 已受理  prompt_id={pid}\n⏳ 生成中...')
 
-    start = time.time()
+    start = time.monotonic()
+    deadline = start + args.timeout
     last_pct = -1
     fails = 0          # 轮询连续失败计数
     down_since = None  # 服务持续不可达的起始时间
@@ -396,6 +374,9 @@ def main():
             down_since = None
         except Exception:
             fails += 1
+            if time.monotonic() >= deadline:
+                print('❌ 超时：未确认任务终止')
+                sys.exit(4)
             # 生成期间 ComfyUI 的 HTTP 接口可能因 GPU 满载而超时, 单次失败不致命
             if fails < 3:
                 continue
@@ -408,9 +389,9 @@ def main():
             print(f'\n⚠️ 轮询连续失败 ({fails} 次), 等待服务恢复...')
             continue
         if pid not in h:
-            if fails:
-                continue
-            # 任务不在 history 且服务可达: 可能已被清空, 检查输出目录兜底
+            if time.monotonic() >= deadline:
+                print('❌ 超时：未确认任务终止')
+                sys.exit(4)
             continue
         entry = h[pid]
         status = entry.get('status', {})
@@ -423,7 +404,7 @@ def main():
                         print(f'  采样进度 {pct}%')
                         last_pct = pct
         if s == 'success':
-            elapsed = int(time.time() - start)
+            elapsed = int(time.monotonic() - start)
             print(f'\n✅ 生成成功! 耗时 {elapsed}s')
             report_video(find_video(entry))
             sys.exit(0)
@@ -431,30 +412,11 @@ def main():
             print('\n❌ 生成失败:')
             print(json.dumps(status, ensure_ascii=False)[:1500])
             sys.exit(1)
-        # 超时处理: 任务可能只是慢 (GPU 满载时 HTTP 也慢), 不立即放弃
-        if time.time() - start >= args.timeout:
-            print(f'\n⏳ 轮询超时 ({args.timeout}s), 检查输出目录等待已提交的任务...')
-            deadline = time.time() + 1800
-            while time.time() < deadline:
-                try:
-                    h2 = get(f'{BASE}/history/{pid}', timeout=30)
-                    if pid in h2 and h2[pid].get('status', {}).get('status_str') == 'success':
-                        print('\n✅ 生成成功 (超时后确认)!')
-                        report_video(find_video(h2[pid]))
-                        sys.exit(0)
-                except Exception:
-                    pass
-                fv = [f for f in os.listdir(OUTPUT_DIR)
-                      if f.startswith(args.prefix) and f.endswith('.mp4')]
-                if fv:
-                    newest = max(os.path.getmtime(os.path.join(OUTPUT_DIR, f)) for f in fv)
-                    if time.time() - newest < 30:
-                        print('\n✅ 输出目录发现新视频 (超时后确认)!')
-                        report_video([(f, '', 'output') for f in fv])
-                        sys.exit(0)
-                time.sleep(20)
-            print('❌ 超时且输出目录无新视频')
+        if time.monotonic() >= deadline:
+            print('❌ 超时：未确认任务终止')
             sys.exit(4)
 
 if __name__ == '__main__':
-    main()
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    sys.exit(main())

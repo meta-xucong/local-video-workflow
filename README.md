@@ -73,10 +73,8 @@ python scripts\vram_scheduler.py recall
 # 生成阶段: 一条命令
 python scripts\qwen_pipeline.py --design-file ..\minimax-h3-pending-xxx.json
 
-# 或者分步:
-python scripts\vram_scheduler.py release
+# 或直接调用 H3：内置完整的 GPU 事务
 python scripts\h3_run.py --prompt "..." --prefix H3_run
-python scripts\vram_scheduler.py recall
 
 # Qwen-Image 2.1 图片生成 (同一调度机制):
 python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768
@@ -95,7 +93,7 @@ python scripts\qwen_pipeline.py --design-file .\video-design.json
 python scripts\qwen_pipeline.py --design-file .\video-design.json --confirm-image
 ```
 
-等待确认时，重复执行第一条命令会显示当前待确认的图片。确认记录保存在设计文件旁。设计或图片内容有变更时，需再次运行第一条命令并确认新结果。单独生图遇到提交失败、生成失败或超时也会尝试回召 Qwen4。如果成功生成但未确认 Qwen4 回召，脚本返回 5，并打印恢复提示。
+等待确认时，重复执行第一条命令会显示当前待确认的图片。确认记录保存在设计文件旁。设计或图片内容有变更时，需再次运行第一条命令并确认新结果。提交结果不明、超时或队列状态未知时不自动回召。如果成功生成但未确认 Qwen4 回召，脚本返回 5，并打印恢复提示。
 
 离线测试命令为 `python -m unittest discover -s tests -v`。
 
@@ -103,7 +101,7 @@ python scripts\qwen_pipeline.py --design-file .\video-design.json --confirm-imag
 
 | 文件 | 说明 |
 |---|---|
-| `scripts\vram_scheduler.py` | 显存调度器 (release/submit/wait/recall/run/status) |
+| `scripts\vram_scheduler.py` | 显存调度器（独立 submit 已停用，使用 run） |
 | `scripts\qwen_img_run.py` | Qwen-Image 2.1 图片生成 (提交 + 轮询 + 输出, 支持 --design-file) |
 | `env.ps1` | 环境变量集中管理 |
 | `SKILL.md` | 技能文档 (2.0 流程) |
@@ -114,7 +112,7 @@ python scripts\qwen_pipeline.py --design-file .\video-design.json --confirm-imag
 
 | 文件 | 说明 |
 |---|---|
-| `scripts\h3_run.py` | 工作流转换 + 提交 + 轮询 (不变) |
+| `scripts\h3_run.py` | 工作流转换、提交、轮询和 GPU 事务 |
 | `scripts\qwen_pipeline.py` | 设计文件校验 (2.0 增加调度器集成) |
 | `scripts\gpu_switch_console.py` | 8199 手动控制台 (**2.0 升级**: 新增 Qwen-Image 2.1 切换目标、切换日志、队列/就绪状态显示) |
 | `scripts\gpu_console_launch.bat` | 控制台启动器 (**2.0 升级**: `browser` 参数走 rundll32 触发右侧浏览器) |
@@ -125,6 +123,8 @@ python scripts\qwen_pipeline.py --design-file .\video-design.json --confirm-imag
 
 技能执行**第一步**就把它开在 DSH 右侧浏览器（聊天链接 `[GPU 切换控制台](http://127.0.0.1:8199)`，In-App Sidebar 偏好下点击即开；兜底 Ctrl+T）。
 
+守卫只读告警，自动生成与显式切换共享跨进程锁。队列忙、状态未知或锁占用时不会抢占任务。外部直接调用 Ollama/ComfyUI 不受锁约束，生成时请勿绕过控制台与技能。
+
 三个切换按钮：**切到 Qwen4** / **切到 ComfyUI (H3)** / **切到 Qwen-Image 2.1**（后两者物理同路径，共用同一 ComfyUI 实例）。
 
 页面显示：当前模式、Ollama/qwen4/ComfyUI 状态、生成队列、显存占用条、切换日志（5s 刷新）。
@@ -133,7 +133,7 @@ API：`GET /api/status`、`GET /api/switch/log`、`POST /api/switch/{qwen,comfyu
 
 > `GPU_Console` 计划任务指向**安装目录**的脚本。升级后必须同步：
 > ```powershell
-> Copy-Item -Force $src\scripts\gpu_switch_console.py "$dst\scripts\"
+> # 无运行中任务时，按部署步骤同步所有调度与控制台脚本，再重启
 > schtasks /End /TN "GPU_Console"; schtasks /Run /TN "GPU_Console"
 > ```
 
