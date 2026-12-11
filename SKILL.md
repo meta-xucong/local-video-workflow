@@ -187,10 +187,10 @@ python scripts\qwen_img_run.py --design-file design.json
 python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --steps 28 --cfg 3.0
 ```
 
-- 采用同一调度事务；`--no-scheduler` 只跳过换模，仍要求 ComfyUI 队列空闲、Ollama 未驻留且获得共享锁
+- H3 和 Qwen-Image 采用同一严格调度事务；不支持 `--no-scheduler`。提交前故障在条件可验证时回召 Qwen4；提交结果未知时保留 ComfyUI 现场。
 - 默认模型 `qwen_image_2.1_int8_convrot.safetensors` + `qwen3vl_8b_int8_convrot` CLIP + `qwen_image_2.1_vae_bf16` VAE
 - 输出在 `output/QwenImg_*.png`，路径由脚本打印
-- 8199 控制台的「切到 Qwen-Image 2.1」按钮只负责把 GPU 让给 ComfyUI；图片提交由本脚本完成
+- 8199 控制台的「仅启动 ComfyUI 服务」不会加载任何模型；调度脚本提交工作流时才加载 H3 或 Qwen-Image。
 
 ---
 

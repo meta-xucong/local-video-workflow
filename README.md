@@ -30,6 +30,10 @@
 
 ## 安装
 
+显存互斥需要 Windows 上的受管 ComfyUI。支持的 ComfyUI 源码提交为 `e6515b16ed360b01bd6548bffaca193f88f181fb`。先备份 `server.py`，从 ComfyUI 根目录执行 `git apply --check <补丁完整路径>` 和 `git apply <补丁完整路径>`。运行时会检查实际启动目录中的 `server.py` 指纹。补丁为 `/prompt` 及其 `/api/prompt` 别名启用一次性提交票据，并在服务进程内独占绑定 `127.0.0.1:11434`。 [GPU 互斥补丁](references/comfyui-server-gpu-interlock.patch)
+
+根目录下的 `ComfyUI_H3` 计划任务使用当前用户的交互式登录，配置一个绝对路径的批处理启动器，任务不得自动重启。启动器在 ComfyUI 根目录运行 `".venv\Scripts\python.exe" main.py --listen 127.0.0.1 --port 8188`。Ollama 在同一用户下以 `ollama serve` 运行，关闭托盘自启。启动和切换均通过控制台或调度脚本执行。
+
 ```powershell
 # 1. 复制技能目录到 DSH skills
 $src = "C:\Users\Administrator\Documents\deepseek-harness\default-workspace\local-video-workflow"
@@ -123,11 +127,11 @@ python scripts\qwen_pipeline.py --design-file .\video-design.json --confirm-imag
 
 技能执行**第一步**就把它开在 DSH 右侧浏览器（聊天链接 `[GPU 切换控制台](http://127.0.0.1:8199)`，In-App Sidebar 偏好下点击即开；兜底 Ctrl+T）。
 
-守卫只读告警，自动生成与显式切换共享跨进程锁。队列忙、状态未知或锁占用时不会抢占任务。外部直接调用 Ollama/ComfyUI 不受锁约束，生成时请勿绕过控制台与技能。
+自动生成与手动切换共享系统级跨进程锁。队列忙、状态未知或锁占用时不会抢占任务。此互斥面向同一用户下按约定运行的本地工具，不隔离不同用户或手工启动的其他 GPU 程序。
 
-三个切换按钮：**切到 Qwen4** / **切到 ComfyUI (H3)** / **切到 Qwen-Image 2.1**（后两者物理同路径，共用同一 ComfyUI 实例）。
+两个按钮：**切到 Qwen4** / **仅启动 ComfyUI 服务**。H3 和 Qwen-Image 共用 ComfyUI；点击启动服务不会加载模型，提交工作流时才加载。
 
-页面显示：当前模式、Ollama/qwen4/ComfyUI 状态、生成队列、显存占用条、切换日志（5s 刷新）。
+页面显示服务、模型、队列、显存、GPU 锁和跨进程切换阶段。提交前失败且具备安全条件时，自动回召 Qwen4。若 POST 已尝试但终态未知，不因队列为空而自动停服务：先核对服务日志及任务记录；在无法确认时保留现场。服务退出且未见遗留工作进程后，允许新的切换。
 
 API：`GET /api/status`、`GET /api/switch/log`、`POST /api/switch/{qwen,comfyui,qwenimage}`。
 
@@ -149,8 +153,4 @@ schtasks /Run /TN "GPU_Console"
 scripts\gpu_console_launch.bat
 ```
 
-手动切换流程（1.0 模式）：
-1. 8199 控制台切到 ComfyUI 模式
-2. DSH 模型选择器切到 AISelf
-3. 执行 `qwen_pipeline.py --no-scheduler --design-file ...`
-4. 完成后手动切回 Qwen 模式
+严格互斥模式不支持 `--no-scheduler` 或绕过调度器的独立 `submit`。控制台仅支持受保护的服务切换；生成使用正常 runner。长链 runner 必须同步等待其 `--hold-gpu` 子进程，不应在一个父租约内并行启动子 runner。

@@ -1,53 +1,93 @@
-"""Shared image/video transaction; caller design work happens before admission."""
-from gpu_coordination import (GpuBusy, ensure_comfy_started, gpu_session,
-                              require_comfy_safe, stop_comfy_if_idle)
-from vram_scheduler import do_recall, do_release, ollama_clear
+"""Shared image/video GPU transaction."""
+from gpu_coordination import (GpuBusy, gpu_lock_held_by_current_process,
+                              gpu_session, require_comfy_safe, require_exclusive_gpu,
+                              start_comfy_exclusive, stop_comfy_if_idle)
+from gpu_handoff import active_tracker, require_reconciled_submission, tracked_handoff
+from vram_scheduler import (SchedulerError, do_recall, do_release, ollama_clear,
+                            _ollama_process_present)
 
 
 def check_submit():
-    """Recheck near POST /prompt, after any workflow conversion or uploads."""
-    if require_comfy_safe() != 'idle' or not ollama_clear():
-        raise GpuBusy('提交前状态已变化，未提交生成')
+    """Recheck after conversion/uploads, immediately before POST /prompt."""
+    from comfy_interlock import managed_listener
+    from vram_scheduler import _ollama_port_free, ollama_loaded_models
+    if (not gpu_lock_held_by_current_process()
+            or require_comfy_safe() != 'idle' or not managed_listener()
+            or _ollama_process_present() is not False or _ollama_port_free()
+            or ollama_loaded_models() is not None or not require_exclusive_gpu()):
+        raise GpuBusy('提交前互斥条件未满足，未提交生成')
 
 
-def run_render(generate, *, scheduled=True, require_ready=False):
-    """Return (result, exit code); hold admission across submit, wait and recovery."""
+def _generate_tracked(generate, tx, tracks_submission):
+    if not tracks_submission:
+        # The callback may submit as soon as it starts.
+        tx.mark_submission_started()
+        result = generate()
+        tx.mark_submission_terminal()
+        return result
+
+    previous_submission = tx.submission_count
+    tx.set('preparing')
+    result = generate()
+    if tx.submission_count == previous_submission or not tx.submission_terminal:
+        tx.disallow_recovery()
+        raise GpuBusy('未确认生成任务终止；保留现场')
+    return result
+
+
+def run_render(generate, *, scheduled=True, require_ready=False, hold_gpu=False,
+               tracks_submission=False):
+    """Hold GPU admission until generation and verified cleanup finish.
+
+    With tracks_submission=True, generate records the actual submission attempt
+    and verified terminal outcome with the gpu_handoff hooks.
+    """
     try:
+        if not scheduled:
+            raise GpuBusy('严格互斥模式禁止 --no-scheduler（旧 1.0 手动模式已停用）')
+        if hold_gpu:
+            if (not gpu_lock_held_by_current_process() or require_comfy_safe() != 'idle'
+                    or _ollama_process_present() is not False
+                    or not require_exclusive_gpu()):
+                raise GpuBusy('长链子任务的 GPU 前置条件/父锁/三模型互斥不满足')
+            tx = active_tracker()
+            if tx is not None:
+                require_reconciled_submission()
+                return _generate_tracked(generate, tx, tracks_submission), 0
+            with tracked_handoff(source='renderer-stage', target='comfyui') as tx:
+                return _generate_tracked(generate, tx, tracks_submission), 0
         with gpu_session():
             state = require_comfy_safe()
-            if (require_ready or not scheduled) and state != 'idle':
+            if state not in ('idle', 'offline'):
+                raise GpuBusy(f'ComfyUI 队列繁忙或状态未知 ({state})，未执行切换')
+            if require_ready and state != 'idle':
                 print('❌ ComfyUI 尚未就绪')
                 return None, 2
-            if not scheduled:
+            with tracked_handoff(source='renderer', target='comfyui') as tx:
+                if state == 'idle' and not stop_comfy_if_idle():
+                    raise GpuBusy('未确认旧 ComfyUI 模型卸载及显存释放')
+                tx.allow_recovery()
+                if not do_release():
+                    raise GpuBusy('未确认旧模型卸载；未提交生成')
+                tx.set('starting')
+                if not start_comfy_exclusive():
+                    raise GpuBusy('未确认新实例就绪；未提交生成')
+
+                result = _generate_tracked(generate, tx, tracks_submission)
+                tx.disallow_recovery()
                 if not ollama_clear():
-                    return None, 6
-                return generate(), 0
-            if not do_release():
-                print('❌ 未确认 Ollama 已释放显存；未启动生成')
-                return None, 1
-            result, code, can_restore = None, 2, True
-            try:
-                if not ensure_comfy_started():
-                    print('❌ 未确认 ComfyUI 就绪；未提交生成')
-                elif not ollama_clear():
-                    print('❌ Ollama 状态已变化；未提交生成')
-                    code, can_restore = 6, False
-                else:
-                    # Unknown submit outcome, local timeout or interrupted polling is not
-                    # evidence that the server-side job has ended.
-                    can_restore = False
-                    try:
-                        result = generate()
-                    except SystemExit as exc:
-                        code = exc.code if isinstance(exc.code, int) else 1
-                        can_restore = code in (0, 1, 2)
-                    else:
-                        code, can_restore = 0, True
-            finally:
-                if not can_restore or not stop_comfy_if_idle() or not do_recall():
-                    print('⚠️ 未安全回召 Qwen4；保留现场，请检查控制台和 ComfyUI 队列')
-                    code = code or 5
-            return result, code
+                    raise GpuBusy('渲染后检测到 Ollama 状态冲突；请检查 GPU 状态')
+                tx.set('recalling')
+                if not stop_comfy_if_idle() or not do_recall():
+                    raise GpuBusy('未确认 ComfyUI 已释放显存并安全回召，停止后续任务')
+            return result, 0
+    except SystemExit as exc:
+        print('❌ 渲染未完成；请检查控制台和 ComfyUI 队列')
+        code = exc.code if type(exc.code) is int and exc.code else 1
+        return None, code
+    except SchedulerError as exc:
+        print(f'❌ GPU 操作未完成: {exc}')
+        return None, exc.code
     except (GpuBusy, OSError) as exc:
         print(f'❌ GPU 操作未完成: {exc}')
         return None, 6

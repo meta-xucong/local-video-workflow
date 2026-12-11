@@ -10,7 +10,9 @@ from urllib.error import URLError
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
+import comfy_interlock
 import gpu_coordination as coord
+import gpu_handoff as handoff
 import gpu_render as render
 import gpu_switch_console as console
 import vram_scheduler as scheduler
@@ -58,12 +60,15 @@ class TransitionTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(redirect_stdout(io.StringIO()))
-        for name, value in [('require_comfy_safe', 'idle'), ('do_release', True),
-                            ('ensure_comfy_started', True), ('ollama_clear', True),
+        for name, value in [('require_comfy_safe', 'offline'), ('do_release', True),
+                            ('start_comfy_exclusive', True), ('ollama_clear', True),
                             ('stop_comfy_if_idle', True), ('do_recall', True)]:
             setattr(self, name, self.stack.enter_context(patch.object(render, name, return_value=value)))
         d = self.stack.enter_context(tempfile.TemporaryDirectory())
         self.stack.enter_context(patch.object(coord, 'LOCK_FILE', Path(d) / 'gpu.lock'))
+        self.stack.enter_context(patch.object(coord, 'TICKET_FILE', Path(d) / 'ticket'))
+        self.stack.enter_context(patch.object(handoff, 'STATE_FILE', Path(d) / 'handoff.json'))
+        self.stack.enter_context(patch.object(handoff, '_recover', return_value='unsafe_state_for_recovery'))
 
     def test_manual_and_automatic_operations_share_admission(self):
         with console.gpu_session():
@@ -81,8 +86,8 @@ class TransitionTests(unittest.TestCase):
 
     def test_release_failure_never_starts_comfy(self):
         self.do_release.return_value = False
-        self.assertEqual(render.run_render(Mock())[1], 1)
-        self.ensure_comfy_started.assert_not_called()
+        self.assertEqual(render.run_render(Mock())[1], 6)
+        self.start_comfy_exclusive.assert_not_called()
         self.do_recall.assert_not_called()
 
     def test_timeout_never_recalls(self):
@@ -92,23 +97,22 @@ class TransitionTests(unittest.TestCase):
 
     def test_stop_must_be_verified_before_recall(self):
         self.stop_comfy_if_idle.return_value = False
-        self.assertEqual(render.run_render(lambda: 'artifact'), ('artifact', 5))
+        self.assertEqual(render.run_render(lambda: 'artifact'), (None, 6))
         self.do_recall.assert_not_called()
 
     def test_success_releases_generates_stops_and_recalls_in_order(self):
         events = Mock()
         events.attach_mock(self.do_release, 'release')
-        events.attach_mock(self.ensure_comfy_started, 'start')
+        events.attach_mock(self.start_comfy_exclusive, 'start')
         events.attach_mock(self.ollama_clear, 'clear')
         events.attach_mock(self.stop_comfy_if_idle, 'stop')
         events.attach_mock(self.do_recall, 'recall')
         events.generate.return_value = 'artifact'
         self.assertEqual(render.run_render(events.generate), ('artifact', 0))
         self.assertEqual([call[0] for call in events.mock_calls],
-                         ['release', 'start', 'clear', 'generate', 'stop', 'recall'])
+                         ['release', 'start', 'generate', 'clear', 'stop', 'recall'])
 
-    def test_legacy_manual_path_also_refuses_resident_ollama(self):
-        self.ollama_clear.return_value = False
+    def test_legacy_manual_path_cannot_bypass_guard(self):
         generate = Mock()
         self.assertEqual(render.run_render(generate, scheduled=False)[1], 6)
         self.do_release.assert_not_called()
@@ -127,7 +131,8 @@ class ConservativeGuardTests(unittest.TestCase):
                 callback.assert_not_called()
 
     def test_other_ollama_model_is_not_unloaded(self):
-        with patch.object(scheduler, 'ollama_loaded_models', return_value=['other:latest']), \
+        with patch.object(comfy_interlock, 'require_managed_guard'), \
+                patch.object(scheduler, 'ollama_loaded_models', return_value=['other:latest']), \
                 patch.object(scheduler, '_set_residence') as set_residence, \
                 redirect_stderr(io.StringIO()):
             self.assertFalse(scheduler.do_release())
@@ -139,7 +144,7 @@ class ConservativeGuardTests(unittest.TestCase):
                 patch.object(console, 'do_recall') as recall:
             for expected in (409, 503):
                 with self.assertRaises(console.SwitchError) as error:
-                    console.switch_to_qwen()
+                    console.switch_to_qwen(Mock())
                 self.assertEqual(error.exception.http_status, expected)
             stop.assert_not_called()
             recall.assert_not_called()

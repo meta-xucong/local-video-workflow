@@ -94,10 +94,11 @@ def main():
                              '(e.g. minimax_h3_ref2va_pruned_int8_convrot.safetensors; '
                              'required when the design uses refs)')
     parser.add_argument('--no-scheduler', action='store_true',
-                        help='skip VRAM scheduler (legacy 1.0 mode: assume user '
-                             'already switched manually)')
+                        help='[已停用] 旧 1.0 手动模式开关，传入即报错')
     parser.add_argument('--confirm-image', action='store_true',
                         help='continue H3 only after the Qwen-Image stage has completed')
+    parser.add_argument('--hold-gpu', action='store_true',
+                        help='child stage of a chain runner holding the GPU lock')
     args = parser.parse_args()
 
     design_path = os.path.abspath(args.design_file)
@@ -111,12 +112,12 @@ def main():
             or not design['prompt'].strip():
         parser.error('design file must contain a non-empty string field named prompt')
     image_stage = design.get('image_stage')
+    if args.no_scheduler:
+        parser.error('--no-scheduler 已停用：三模型硬互斥下所有提交都必须走调度器')
     if image_stage is not None:
         if (not isinstance(image_stage, dict) or not isinstance(image_stage.get('prompt'), str)
                 or not image_stage['prompt'].strip()):
             parser.error('image_stage 必须是包含非空 prompt 的对象')
-        if args.no_scheduler:
-            parser.error('image_stage 需要自动回召，不支持 --no-scheduler')
         if design.get('first_frame') is not None:
             parser.error('image_stage 的产物用作首帧，请将 first_frame 留空')
     elif args.confirm_image:
@@ -234,8 +235,11 @@ def main():
             return
         command.extend(['--first-frame', approved_image])
 
-    if args.no_scheduler:
-        command.append('--no-scheduler')
+    if args.hold_gpu:
+        from gpu_coordination import gpu_lock_held_by_current_process
+        if not gpu_lock_held_by_current_process():
+            parser.error('--hold-gpu requires a live parent holding the shared GPU lock')
+        command.append('--hold-gpu')
     print(f'执行 H3 设计: {design_path}', flush=True)
     sys.exit(subprocess.run(command).returncode)
 

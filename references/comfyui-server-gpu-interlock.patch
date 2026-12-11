@@ -1,0 +1,53 @@
+diff --git a/server.py b/server.py
+index 3eb75d92..51bd8167 100644
+--- a/server.py
++++ b/server.py
+@@ -5,4 +5,25 @@ import asyncio
+ import traceback
+ import time
++import hmac
++import socket
++from pathlib import Path
++
++# This managed installation owns the GPU exclusively while its server exists.
++# Bind without listening to prevent native Ollama clients or a second Ollama
++# server from using the local inference endpoint until this process exits.
++_ollama_interlock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++try:
++    _ollama_interlock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
++    _ollama_interlock.bind(("127.0.0.1", 11434))
++except OSError as exc:
++    _ollama_interlock.close()
++    raise RuntimeError("GPU interlock: Ollama endpoint is still in use") from exc
++
++_gpu_ticket_path = Path.home() / ".dsh" / "local-video-gpu.ticket"
++try:
++    _gpu_ticket = _gpu_ticket_path.read_text(encoding="ascii").strip()
++except FileNotFoundError:
++    _gpu_ticket = ""
++_gpu_consumed_ticket = ""
+
+ import nodes
+@@ -1164,5 +1185,21 @@ class PromptServer():
+         @routes.post("/prompt")
+         async def post_prompt(request):
+-            logging.info("got prompt")
++            global _gpu_consumed_ticket
++            try:
++                current_ticket = _gpu_ticket_path.read_text(encoding="ascii").strip()
++            except OSError:
++                current_ticket = ""
++            supplied_ticket = request.headers.get("X-DSH-GPU-Ticket", "")
++            if not current_ticket or hmac.compare_digest(current_ticket, _gpu_consumed_ticket):
++                return web.json_response({"error": "GPU interlock: missing or replayed scheduler ticket"}, status=423)
++            if not hmac.compare_digest(supplied_ticket, current_ticket):
++                return web.json_response({"error": "GPU interlock: invalid scheduler ticket"}, status=423)
++            _gpu_consumed_ticket = current_ticket
++            try:
++                _gpu_ticket_path.unlink(missing_ok=True)
++            except OSError:
++                logging.error("GPU interlock: could not remove consumed ticket")
++                return web.json_response({"error": "GPU interlock: ticket cleanup failed"}, status=503)
++            logging.info("got scheduler-authorized prompt")
+             json_data =  await request.json()
+             json_data = self.trigger_on_prompt(json_data)
