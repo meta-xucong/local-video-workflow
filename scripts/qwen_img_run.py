@@ -11,12 +11,14 @@ Qwen-Image 2.1 图片生成脚本 (ComfyUI API 直控)
   python qwen_img_run.py --prompt "..." --negative "模糊, 低质量"
   python qwen_img_run.py --prompt "..." --prefix MYIMG   # 输出前缀
   python qwen_img_run.py --design-file design.json       # 设计文件 (CLI 参数优先)
-  python qwen_img_run.py --prompt "..." --no-scheduler   # 跳过 VRAM 调度 (手动已切)
+  python qwen_img_run.py --prompt "..." --no-scheduler   # 已停用：传入即报错
   python qwen_img_run.py --prompt "..." --require-ready  # 服务未就绪直接退出
+  python qwen_img_run.py --prompt "..." --init-image tail.png --denoise 0.7  # img2img
 
 设计文件字段 (JSON, 均可选, CLI 同名参数优先):
   prompt / negative / width / height / steps / cfg / seed /
-  sampler / scheduler / unet / clip / vae / prefix / timeout
+  sampler / scheduler / unet / clip / vae / prefix / timeout /
+  init_image / denoise
 
 环境变量:
   COMFYUI_URL   http://127.0.0.1:8188
@@ -32,8 +34,10 @@ import sys
 import time
 import urllib.request
 import urllib.error
+import uuid
 
-from gpu_coordination import COMFY_URL as BASE, open_api
+from gpu_coordination import COMFY_URL as BASE, TICKET_FILE, open_api
+from gpu_handoff import mark_submission_started, mark_submission_terminal
 from gpu_render import check_submit, run_render
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WF_PATH = os.path.join(SKILL_DIR, 'assets', 'QwenImage_workflow.json')
@@ -44,6 +48,12 @@ DEFAULT_UNET = 'qwen_image_2.1_int8_convrot.safetensors'
 DEFAULT_CLIP = 'qwen3vl_8b_int8_convrot.safetensors'
 DEFAULT_VAE = 'qwen_image_2.1_vae_bf16.safetensors'
 DEFAULT_NEG = 'blurry, low quality, worst quality, jpeg artifacts, watermark, text, signature'
+
+# img2img 节点 id (LoadImage / VAEEncode), 与 KSampler latent_image 重接
+INIT_LOAD_ID = '20'
+INIT_ENCODE_ID = '21'
+DEFAULT_DENOISE = 0.75
+IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.webp')
 
 
 def get(url, timeout=15):
@@ -75,6 +85,33 @@ def report_image(fi):
         print(f'   在线: {BASE}/view?filename={quote(fn)}'
               f'&subfolder={quote(sub)}&type={typ}')
     return paths
+
+
+def check_image(path):
+    """校验本地图片路径; 返回绝对路径, 不合格则抛 ValueError"""
+    p = os.path.abspath(path)
+    if not os.path.isfile(p):
+        raise ValueError(f'图片不存在: {p}')
+    if os.path.splitext(p)[1].lower() not in IMAGE_EXTS:
+        raise ValueError(f'图片格式不支持 (仅 png/jpg/jpeg/webp): {p}')
+    return p
+
+
+def upload_image(path):
+    """上传到 ComfyUI input 目录 (/upload/image), 返回服务端文件名"""
+    boundary = uuid.uuid4().hex
+    name = 'qwenimg_' + uuid.uuid4().hex[:8] + '_' + os.path.basename(path)
+    with open(path, 'rb') as f:
+        data = f.read()
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; '
+            f'filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n').encode('utf-8') \
+        + data \
+        + (f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\n'
+           f'true\r\n--{boundary}--\r\n').encode('utf-8')
+    req = urllib.request.Request(f'{BASE}/upload/image', data=body,
+                                 headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+    with open_api(req, timeout=60) as resp:
+        return json.loads(resp.read().decode('utf-8'))['name']
 
 
 def build_prompt(args):
@@ -111,6 +148,21 @@ def build_prompt(args):
         node.pop('prompt', None)
         node['text'] = text
     prompt['9']['inputs']['filename_prefix'] = args.prefix or 'QwenImg'
+
+    # ── img2img: init_image 上传 + LoadImage/VAEEncode 注入 + KSampler 重接 ──
+    if getattr(args, 'init_image', None):
+        server_name = upload_image(check_image(args.init_image))
+        prompt['22'] = {'class_type': 'ImageScale', 'inputs': {
+            'image': [INIT_LOAD_ID, 0], 'width': width, 'height': height,
+            'upscale_method': 'bicubic', 'crop': 'disabled'}}
+        prompt[INIT_LOAD_ID] = {'class_type': 'LoadImage',
+                                'inputs': {'image': server_name}}
+        prompt[INIT_ENCODE_ID] = {'class_type': 'VAEEncode',
+                                  'inputs': {'pixels': ['22', 0],
+                                             'vae': ['3', 0]}}
+        prompt['5']['inputs']['latent_image'] = [INIT_ENCODE_ID, 0]
+        prompt['5']['inputs']['denoise'] = args.denoise if args.denoise is not None else DEFAULT_DENOISE
+        print(f'🖼️  img2img: {server_name}  denoise={prompt["5"]["inputs"]["denoise"]}')
     return prompt
 
 
@@ -134,8 +186,15 @@ def main():
     ap.add_argument('--prefix', help='输出文件名前缀 (默认 QwenImg)')
     ap.add_argument('--timeout', type=int, help='轮询超时秒数 (默认 600)')
     ap.add_argument('--require-ready', action='store_true', help='服务未就绪直接退出')
-    ap.add_argument('--no-scheduler', action='store_true', help='跳过 VRAM 调度器')
+    ap.add_argument('--no-scheduler', action='store_true',
+                    help='[已停用] 旧 1.0 手动模式开关，传入即报错')
     ap.add_argument('--result-file', default=None, help='成功后写入图片路径的 JSON 文件')
+    ap.add_argument('--init-image', default=None,
+                    help='img2img 初始图 (本地路径; 上传到 ComfyUI input 目录)')
+    ap.add_argument('--denoise', type=float, default=None,
+                    help=f'img2img 去噪强度 (默认 {DEFAULT_DENOISE}; 仅 --init-image 时生效)')
+    ap.add_argument('--hold-gpu', action='store_true',
+                    help='链式 runner 子阶段: 父进程已持有 GPU 锁, 不再自行切换')
     args = ap.parse_args()
 
     # ── design-file 合并 (CLI 参数优先) ──────────────────
@@ -152,7 +211,7 @@ def main():
         # 仅当 CLI 未显式给值时才用设计文件 (None = 未给)
         for key in ('prompt', 'negative', 'width', 'height', 'steps', 'cfg',
                     'seed', 'sampler', 'scheduler', 'unet', 'clip', 'vae',
-                    'prefix', 'timeout'):
+                    'prefix', 'timeout', 'init_image', 'denoise'):
             if getattr(args, key) is None and key in design:
                 setattr(args, key, design[key])
     if not isinstance(args.prompt, str) or not args.prompt.strip():
@@ -161,11 +220,23 @@ def main():
         args.timeout = 600
     if type(args.timeout) is not int or args.timeout <= 0:
         ap.error('timeout 必须为正整数')
+    if args.no_scheduler:
+        ap.error('--no-scheduler 已停用：三模型硬互斥下所有提交都必须走调度器')
+    if args.denoise is not None and (not args.init_image or
+            type(args.denoise) not in (int, float) or not (0.0 < args.denoise <= 1.0)):
+        ap.error('denoise 仅支持 img2img，且必须在 (0, 1] 区间')
+    if args.init_image is not None:
+        if not isinstance(args.init_image, str) or not args.init_image.strip():
+            ap.error('init_image 必须是非空文件路径')
+        try:
+            args.init_image = check_image(args.init_image)
+        except ValueError as exc:
+            ap.error(str(exc))
 
-    prompt = build_prompt(args)
-    images, code = run_render(lambda: generate(args, prompt),
-                              scheduled=not args.no_scheduler,
-                              require_ready=args.require_ready)
+    images, code = run_render(lambda: generate(args, build_prompt(args)),
+                              scheduled=True,
+                              require_ready=args.require_ready,
+                              hold_gpu=args.hold_gpu, tracks_submission=True)
     if code:
         return code
     paths = report_image(images)
@@ -185,8 +256,15 @@ def generate(args, prompt):
 
     check_submit()
     payload = json.dumps({'prompt': prompt, 'client_id': 'qwen-img-run'}).encode('utf-8')
+    try:
+        ticket = TICKET_FILE.read_text(encoding='ascii').strip()
+    except OSError as exc:
+        print(f'❌ GPU scheduler ticket 缺失，拒绝提交: {exc}')
+        sys.exit(6)
     req = urllib.request.Request(f'{BASE}/prompt', data=payload,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json',
+                                          'X-DSH-GPU-Ticket': ticket})
+    mark_submission_started()
     try:
         with open_api(req, timeout=30) as resp:
             result = json.loads(resp.read().decode('utf-8'))
@@ -217,12 +295,15 @@ def generate(args, prompt):
                 sys.exit(4)
             continue
         entry = h[pid]
-        s = entry.get('status', {}).get('status_str', '')
-        if s == 'success':
+        status = entry.get('status', {})
+        s = status.get('status_str', '')
+        if s == 'success' and status.get('completed') is True:
+            mark_submission_terminal()
             elapsed = int(time.time() - start)
             print(f'\n✅ 生成成功! 耗时 {elapsed}s')
             return find_image(entry)
         elif s == 'error':
+            mark_submission_terminal()
             print('\n❌ 生成失败:')
             print(json.dumps(entry.get('status', {}), ensure_ascii=False)[:1500])
             sys.exit(1)

@@ -19,7 +19,8 @@ MiniMax H3 会话直控生成脚本
         / 1 提交失败 / 3 服务崩溃 / 4 超时
 """
 import json, urllib.request, urllib.error, time, sys, argparse, os
-from gpu_coordination import COMFY_URL as BASE, open_api
+from gpu_coordination import COMFY_URL as BASE, TICKET_FILE, open_api
+from gpu_handoff import mark_submission_started, mark_submission_terminal
 from gpu_render import check_submit, run_render
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WF_PATH = os.path.join(SKILL_DIR, 'assets', 'H3_with_lora_workflow.json')
@@ -293,12 +294,17 @@ def main():
                     help='场景参考图本地路径, 可重复 (最多 9 张; 可与首尾帧/关键帧混用)')
     ap.add_argument('--timeout', type=int, default=7200,
                     help='生成轮询超时 (默认 7200s; 1080p/240 帧实测约 47 分钟)')
-    ap.add_argument('--no-scheduler', action='store_true', help='不自动换模，但仍检查 GPU 互斥')
+    ap.add_argument('--no-scheduler', action='store_true',
+                    help='[已停用] 旧 1.0 手动模式开关，传入即报错')
+    ap.add_argument('--hold-gpu', action='store_true', help='仅供持有父级 GPU 锁的长链调用')
     args = ap.parse_args()
     if args.timeout <= 0:
         ap.error('timeout 必须为正整数')
-    _, code = run_render(lambda: generate(args), scheduled=not args.no_scheduler,
-                         require_ready=args.require_ready)
+    if args.no_scheduler:
+        ap.error('--no-scheduler 已停用：三模型硬互斥下所有提交都必须走调度器')
+    _, code = run_render(lambda: generate(args), scheduled=True,
+                         require_ready=args.require_ready, hold_gpu=args.hold_gpu,
+                         tracks_submission=True)
     return code
 
 
@@ -345,8 +351,15 @@ def generate(args):
 
     check_submit()
     payload = json.dumps({'prompt': prompt, 'client_id': 'h3-skill'}).encode('utf-8')
+    try:
+        ticket = TICKET_FILE.read_text(encoding='ascii').strip()
+    except OSError as exc:
+        print(f'❌ GPU scheduler ticket 缺失，拒绝提交: {exc}')
+        sys.exit(6)
     req = urllib.request.Request(f'{BASE}/prompt', data=payload,
-                                 headers={'Content-Type': 'application/json'})
+                                 headers={'Content-Type': 'application/json',
+                                          'X-DSH-GPU-Ticket': ticket})
+    mark_submission_started()
     try:
         with open_api(req, timeout=30) as resp:
             result = json.loads(resp.read().decode('utf-8'))
@@ -403,12 +416,18 @@ def generate(args):
                     if pct > last_pct:
                         print(f'  采样进度 {pct}%')
                         last_pct = pct
-        if s == 'success':
+        if s == 'success' and status.get('completed') is True:
+            mark_submission_terminal()
             elapsed = int(time.monotonic() - start)
             print(f'\n✅ 生成成功! 耗时 {elapsed}s')
-            report_video(find_video(entry))
-            sys.exit(0)
+            videos = find_video(entry)
+            if not videos:
+                print('❌ 生成完成，但未找到输出视频')
+                sys.exit(1)
+            report_video(videos)
+            return videos
         elif s == 'error':
+            mark_submission_terminal()
             print('\n❌ 生成失败:')
             print(json.dumps(status, ensure_ascii=False)[:1500])
             sys.exit(1)

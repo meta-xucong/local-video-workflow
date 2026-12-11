@@ -31,8 +31,8 @@
 ## ⚠️ 显存互斥：H3 与本地 LLM 不能同时跑
 
 - 本地 qwen4-uncensored（256K ctx）占用约 26.8GB；H3 峰值 30.5GB；两者叠加远超 32GB
-- 跑 H3 前确认 Ollama 未运行：`curl http://127.0.0.1:11434/api/version`（或 `netstat -ano | findstr :11434`）；有则先 `taskkill /F /IM ollama.exe` 等。注意 DSH 沙箱内 `tasklist` 只列本回合进程树，查不到不代表没运行
-- Ollama 的 keep_alive:0 卸载后服务仍在，下个请求会自动重新加载——要真正让出显存必须 taskkill
+- 按部署说明由调度器确认 Ollama 卸载、受管进程退出并释放显存。不要按进程名批量结束，也不要在未知提交仍可能发生时停 ComfyUI。
+- 仅收到 `keep_alive:0` 的响应不能证明 Ollama 已退出；运行 H3 前还必须验证端口、进程和物理显存。
 - Ollama 已设为纯手动模式（无任何开机自启），由用户手动拉起
 
 ## 常见故障
@@ -57,7 +57,7 @@
 
 ### 页面"重新连接中"
 后端挂了或 WebSocket 断。先 `curl http://127.0.0.1:8188/system_stats` 确认：
-- 不通 → `schtasks /Run /TN "ComfyUI_H3"` 重启，等 30-60 秒
+- 不通 → 通过 8199 控制台核对当前模型和事务状态，再选择「仅启动 ComfyUI 服务」。
 - 通但页面连不上 → 刷新页面即可（WebSocket 握手 101 才算正常）
 
 ### HTTP 400 提交失败
@@ -94,7 +94,7 @@ RTX 5090 (Blackwell) + ComfyUI 0.44.2 的已知不稳定模式：进程直接消
 2. **无 prompt 参数 = 交互 REPL**：`ollama run model` 不带 prompt 参数时进入交互模式，Windows 管道 stdin 下挂起不加载模型
 3. **正确架构 = 分离 serve + HTTP API**：`Popen([ollama,'serve'], creationflags=DETACHED|NEW_PROCESS_GROUP, stdio=DEVNULL)` 起服务 → `/api/generate`（stream:false, keep_alive:'10m'）调用。实测全程 74s 出片
 4. **stdin 必须 DEVNULL**：继承被阻塞的父 stdin 会导致 CLI 挂起
-5. **设计前必须 taskkill 全部 ollama 进程**：托盘 `ollama app.exe` 会自动重生 serve 服务，坏状态下 API 500 或挂起
+5. 托盘 `ollama app.exe` 会尝试重启 serve 服务；严格互斥部署须关闭托盘自启。
 6. `ollama run` CLI 拉起的服务本身是健康的（日志在 `%LOCALAPPDATA%\Ollama\server.log`），早期 API 500 的根因是托盘重生服务的状态问题
 
 ## 已废弃：旧版本地模型分工模式

@@ -15,11 +15,13 @@ import subprocess
 import sys
 import time
 import urllib.request
+import socket
 from urllib.parse import quote, urlsplit
 
 from gpu_coordination import (
     COMFY_URL, NO_WINDOW, OLLAMA_URL, GpuBusy, comfy_state, confirmed_refusal,
-    ensure_comfy_started, gpu_session, require_comfy_safe, stop_comfy_if_idle,
+    gpu_session, require_comfy_safe, stop_comfy_if_idle,
+    gpu_free_mib, other_comfy_processes_present,
 )
 
 OLLAMA_MODEL = os.environ.get('OLLAMA_MODEL', 'qwen4-uncensored:latest')
@@ -123,22 +125,188 @@ def _set_residence(keep, deadline):
         raise SchedulerError(f'Ollama /api/generate 未确认请求: {result!r}', code=2)
 
 
-def do_release():
-    """Unload only OLLAMA_MODEL and verify clearance; caller holds the GPU lock."""
+def _require_managed_ollama_endpoint():
+    """Only manage the current user's supported IPv4 loopback Ollama listener."""
+    if OLLAMA_URL != 'http://127.0.0.1:11434':
+        raise SchedulerError('GPU 互斥仅支持当前用户的 http://127.0.0.1:11434 Ollama 服务', code=2)
+
+
+def _ollama_install_root(local_app_data):
+    if not os.path.isabs(local_app_data):
+        raise SchedulerError('无法确认当前用户的 Ollama 安装路径', code=2)
+    return os.path.join(os.path.normpath(local_app_data), 'Programs', 'Ollama')
+
+
+def _ollama_windows_query(command, deadline):
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
+                            capture_output=True, timeout=_remaining(deadline, 10),
+                            creationflags=NO_WINDOW, check=True)
+    return result.stdout.decode('utf-8-sig').strip()
+
+
+def _ollama_process_present():
+    """Detect server/model processes independently of endpoint ownership."""
     try:
+        result = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+             "@(Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in @('ollama','llama-server') }).Count"],
+            capture_output=True, timeout=10, creationflags=NO_WINDOW, check=True)
+        return int(result.stdout.decode('ascii').strip()) > 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _ollama_port_free():
+    """Require the exact managed endpoint and prove exclusive IPv4 bind availability."""
+    try:
+        _require_managed_ollama_endpoint()
+    except SchedulerError:
+        return False
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == 'nt':
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        probe.bind(('127.0.0.1', 11434))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def _managed_ollama_listener(deadline):
+    """Identify the sole listener and reject foreign or detached Ollama processes."""
+    command = r'''$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$l=@(Get-NetTCPConnection -LocalPort 11434 -State Listen)
+if ($l.Count -ne 1 -or $l[0].LocalAddress -ne '127.0.0.1') { throw 'ambiguous listener' }
+$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$items=@(Get-CimInstance Win32_Process -Filter "Name='ollama.exe' OR Name='llama-server.exe'")
+$out=@(foreach ($p in $items) {
+  $owner=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid
+  [pscustomobject]@{pid=[int]$p.ProcessId; ppid=[int]$p.ParentProcessId; exe=$p.ExecutablePath;
+    cmd=$p.CommandLine; created=$p.CreationDate.ToUniversalTime().Ticks.ToString();
+    sameUser=($owner.ReturnValue -eq 0 -and $owner.Sid -eq $me)}
+})
+$local=[Environment]::GetFolderPath('LocalApplicationData')
+$id=[int]$l[0].OwningProcess
+$p=Get-Process -Id $id
+$null=$p.Handle
+$started=$p.StartTime.ToUniversalTime().Ticks.ToString()
+@{listener=$id; started=$started; processes=$out; localAppData=$local} | ConvertTo-Json -Depth 4 -Compress'''
+    try:
+        _require_managed_ollama_endpoint()
+        snapshot = json.loads(_ollama_windows_query(command, deadline))
+        root = _ollama_install_root(snapshot['localAppData'])
+        pid = snapshot['listener']
+        processes = snapshot['processes']
+        listeners = [item for item in processes if item['pid'] == pid]
+        if type(pid) is not int or pid <= 0 or len(listeners) != 1:
+            return None
+        listener = listeners[0]
+        if abs(int(snapshot['started']) - int(listener['created'])) > 9:
+            return None
+        expected = os.path.join(root, 'ollama.exe')
+        expected_worker = os.path.join(root, 'lib', 'ollama', 'llama-server.exe')
+        exe = listener['exe']
+        if os.path.normcase(os.path.normpath(exe)) != os.path.normcase(expected):
+            return None
+        if not re.fullmatch(r'(?P<quote>"?)' + re.escape(exe) + r'(?P=quote)\s+serve',
+                            listener['cmd'] or '', re.I):
+            return None
+        for item in processes:
+            if item['sameUser'] is not True or int(item['created']) <= 0:
+                return None
+            if item is not listener and (
+                    os.path.normcase(os.path.normpath(item['exe'])) != os.path.normcase(expected_worker)
+                    or item['ppid'] != pid or int(item['created']) < int(listener['created'])):
+                return None
+        return listener
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, SchedulerError):
+        return None
+
+
+def _stop_ollama_after_release(listener, deadline):
+    """Stop the captured listener after unload; independently verify every worker exits."""
+    if ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT)) != []:
+        raise SchedulerError('停止前 Ollama 驻留列表已变化')
+    # A worker can exit between the CIM snapshot and its owner query.
+    # Retry identity reads while the original listener is still plausible.
+    for _ in range(3):
+        current = _managed_ollama_listener(deadline)
+        if current == listener:
+            break
+        if current is not None:
+            raise SchedulerError('停止前 Ollama 监听进程身份已变化')
+        _pause(deadline, 0.5)
+    else:
+        raise SchedulerError('停止前无法验证 Ollama 监听进程身份')
+    pid = int(listener['pid'])
+    created = int(listener['created'])
+    command = f'''$ErrorActionPreference='Stop'
+$p=Get-Process -Id {pid}
+$null=$p.Handle
+if ([math]::Abs($p.StartTime.ToUniversalTime().Ticks - {created}L) -gt 9) {{ throw 'listener identity changed' }}
+$l=@(Get-NetTCPConnection -LocalPort 11434 -State Listen)
+if ($l.Count -ne 1 -or $l[0].LocalAddress -ne '127.0.0.1' -or $l[0].OwningProcess -ne {pid}) {{ throw 'listener changed' }}
+$p.Kill()
+if (-not $p.WaitForExit(5000)) {{ throw 'listener exit timed out' }}'''
+    subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
+                   capture_output=True, timeout=_remaining(deadline, 10), creationflags=NO_WINDOW, check=True)
+    while time.monotonic() < deadline:
+        try:
+            current = ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
+        except SchedulerError as exc:
+            # Windows may reset an in-flight /api/ps while the stopped listener
+            # exits. Retry only the read, and still require an explicit refusal.
+            cause = exc.__cause__
+            if not isinstance(getattr(cause, 'reason', cause), ConnectionResetError):
+                raise
+        else:
+            if current is not None:
+                # The managed shutdown has returned. A responding Ollama API
+                # at this point may be a competing or restarted service.
+                return False
+            if _ollama_port_free() and _ollama_process_present() is False:
+                return True
+        _pause(deadline, 1)
+    return False
+
+
+def do_release():
+    """Unload Ollama and stop its service, verifying endpoint/process/VRAM release."""
+    try:
+        from comfy_interlock import require_managed_guard
+        require_managed_guard()
+        _require_managed_ollama_endpoint()
         target = _model_key(OLLAMA_MODEL)
         deadline = time.monotonic() + RELEASE_TIMEOUT
         loaded = ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
         _remaining(deadline, API_TIMEOUT)
         if loaded is None:
-            print('[release] 已确认本机 Ollama 端口拒绝连接')
+            if not _ollama_port_free() or _ollama_process_present() is not False:
+                raise SchedulerError('Ollama API 不可用但 listener/进程状态未确认，拒绝加载 ComfyUI 模型')
+            free = gpu_free_mib()
+            if free is None or free < 27000:
+                raise SchedulerError(f'Ollama 端口拒绝连接但物理显存空余不足/未知 ({free} MiB)；拒绝启动其他模型')
+            print(f'[release] 已确认 Ollama 端口拒绝连接，物理显存空余 {free} MiB')
             return True
         others = [name for name in loaded if _model_key(name) != target]
         if others:
             raise SchedulerError(f'其他 Ollama 模型仍驻留，拒绝卸载或切换: {others}')
+        listener = _managed_ollama_listener(deadline)
+        if listener is None:
+            raise SchedulerError('无法确认 Ollama 监听进程归属，拒绝卸载')
         if not loaded:
-            print('[release] 已确认 Ollama 无驻留模型')
+            if not _stop_ollama_after_release(listener, deadline):
+                raise SchedulerError('Ollama 无模型但服务/进程仍可用，无法建立排他模型互斥')
+            free = gpu_free_mib()
+            if free is None or free < 27000:
+                raise SchedulerError(f'Ollama 服务退出后物理显存空余不足/未知 ({free} MiB)')
+            print(f'[release] 已确认 Ollama 无驻留模型、服务退出，显存空余 {free} MiB')
             return True
+        if _managed_ollama_listener(deadline) != listener:
+            raise SchedulerError('Ollama 监听进程已变化，拒绝卸载')
         _set_residence(0, deadline)
         while True:
             loaded = ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
@@ -146,27 +314,34 @@ def do_release():
             if loaded is None:
                 raise SchedulerError('卸载后 Ollama 离线，无法验证卸载结果')
             if not loaded:
-                print(f'[release] 已确认 {OLLAMA_MODEL} 卸载，Ollama 无驻留模型')
+                if not _stop_ollama_after_release(listener, deadline):
+                    raise SchedulerError('Ollama 模型已卸载但服务/进程仍存活，拒绝启动 ComfyUI')
+                free = gpu_free_mib()
+                if free is None or free < 27000:
+                    raise SchedulerError(f'Ollama 服务退出后物理显存空余不足/未知 ({free} MiB)')
+                print(f'[release] 已确认 {OLLAMA_MODEL} 卸载、Ollama 服务退出，显存空余 {free} MiB')
                 return True
             others = [name for name in loaded if _model_key(name) != target]
             if others:
                 raise SchedulerError(f'检测到其他 Ollama 模型仍驻留: {others}')
             _pause(deadline, 1)
-    except (SchedulerError, ValueError) as exc:
+    except (SchedulerError, OSError, subprocess.SubprocessError, ValueError) as exc:
         print(f'[release] {exc}', file=sys.stderr)
         return False
 
 
 def _start_ollama(deadline):
     """Start only a confirmed absent, configured local Ollama endpoint."""
-    endpoint = urlsplit(OLLAMA_URL)
-    if (endpoint.scheme != 'http' or endpoint.hostname not in ('127.0.0.1', 'localhost', '::1')
-            or endpoint.username is not None or endpoint.path or endpoint.query or endpoint.fragment):
-        raise SchedulerError('仅能自动启动本机 HTTP Ollama，请检查 OLLAMA_URL', code=2)
-    exe = next((path for path in (
-        os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'Ollama', 'ollama.exe'),
-        r'C:\Program Files\Ollama\ollama.exe',
-    ) if os.path.isabs(path) and os.path.isfile(path)), 'ollama')
+    _require_managed_ollama_endpoint()
+    try:
+        local_app_data = _ollama_windows_query(
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
+            "[Console]::Write([Environment]::GetFolderPath('LocalApplicationData'))", deadline)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise SchedulerError('无法查询当前用户的 Ollama 安装路径', code=2) from exc
+    exe = os.path.join(_ollama_install_root(local_app_data), 'ollama.exe')
+    if not os.path.isfile(exe):
+        raise SchedulerError('未找到当前用户的 Ollama 安装', code=2)
     env = dict(os.environ, OLLAMA_HOST=OLLAMA_URL)
     flags = 0x00000008 if os.name == 'nt' else 0  # DETACHED_PROCESS
     try:
@@ -178,12 +353,20 @@ def _start_ollama(deadline):
     start_deadline = min(deadline, time.monotonic() + OLLAMA_START_TIMEOUT)
     # The listener may not yet exist. A malformed reply or timeout is not absence.
     while True:
-        loaded = ollama_loaded_models(timeout=_remaining(start_deadline, API_TIMEOUT))
-        if loaded is not None:
-            _remaining(start_deadline, API_TIMEOUT)
-            return loaded
         if process.poll() is not None:
             raise SchedulerError('Ollama 启动进程已退出，服务仍未就绪', code=2)
+        try:
+            loaded = ollama_loaded_models(timeout=_remaining(start_deadline, API_TIMEOUT))
+        except SchedulerError as exc:
+            if not _is_transient_ollama_probe_error(exc):
+                raise
+        else:
+            if loaded is not None:
+                _remaining(start_deadline, API_TIMEOUT)
+                listener = _managed_ollama_listener(deadline)
+                if not listener or process.poll() is not None or listener['pid'] != process.pid:
+                    raise SchedulerError('已响应的 Ollama 服务不是刚启动的受管进程', code=2)
+                return loaded
         _pause(start_deadline, 1)
 
 
@@ -208,32 +391,88 @@ def _recall_keep(keep):
     raise SchedulerError('回召需要有效且非零的 keep_alive，例如 30m、2h 或 -1')
 
 
-def do_recall(keep=None):
-    """Verify OLLAMA_MODEL is loaded; caller holds the lock and has stopped ComfyUI."""
+def _is_transient_ollama_probe_error(exc):
+    """Recognize direct or urllib-wrapped timeouts from the /api/ps probe."""
+    cause = exc.__cause__
+    return isinstance(getattr(cause, 'reason', cause), TimeoutError)
+
+
+def _probe_ollama_loaded(deadline):
+    """Retry only temporary /api/ps timeouts within the active recall deadline."""
+    while True:
+        try:
+            return ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
+        except SchedulerError as exc:
+            if not _is_transient_ollama_probe_error(exc):
+                raise
+            _pause(deadline, 1)
+
+
+def _require_comfy_offline():
+    if comfy_state() != 'offline' or other_comfy_processes_present() is not False:
+        raise SchedulerError('未确认 ComfyUI 离线且工作进程全部退出，无法安全回召')
+
+
+def _recall_target_loaded(loaded, target):
+    if not isinstance(loaded, list):
+        raise SchedulerError('无法确认 Ollama 驻留列表')
+    if loaded == []:
+        return False
+    if len(loaded) != 1 or _model_key(loaded[0]) != target:
+        raise SchedulerError(f'Ollama 驻留列表不是唯一目标模型，无法安全回召: {loaded}')
+    return True
+
+
+def _require_recall_headroom():
+    free = gpu_free_mib()
+    if free is None or free < 27000:
+        raise SchedulerError(f'加载 Qwen4 前物理显存空余不足/未知 ({free} MiB)，拒绝加载')
+
+
+def do_recall(keep=None, *, on_error=None):
+    """Verify ComfyUI teardown and the exclusive residency of the Ollama target."""
     try:
+        _require_managed_ollama_endpoint()
         target = _model_key(OLLAMA_MODEL)
         keep = _recall_keep(keep)
+        _require_comfy_offline()
         deadline = time.monotonic() + RECALL_TIMEOUT
-        loaded = ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
+        loaded = _probe_ollama_loaded(deadline)
         if loaded is None:
+            if not _ollama_port_free() or _ollama_process_present() is not False:
+                raise SchedulerError('回召前 Ollama 端口/进程状态异常，拒绝启动模型')
+            _require_recall_headroom()
+            _require_comfy_offline()
             loaded = _start_ollama(deadline)
-        if any(_model_key(name) == target for name in loaded):
-            print(f'[recall] 已确认 {OLLAMA_MODEL} 已加载')
-            return True
-        if loaded:
-            raise SchedulerError(f'其他 Ollama 模型仍驻留，拒绝回召: {loaded}')
-        _set_residence(keep, deadline)
-        while True:
-            loaded = ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
-            _remaining(deadline, API_TIMEOUT)
-            if loaded is None:
-                raise SchedulerError('回召后 Ollama 离线，无法验证加载结果')
-            if any(_model_key(name) == target for name in loaded):
-                print(f'[recall] 已确认 {OLLAMA_MODEL} 已加载')
-                return True
-            _pause(deadline, 2)
+        listener = _managed_ollama_listener(deadline)
+        if listener is None:
+            raise SchedulerError('无法确认 Ollama 监听进程归属，拒绝回召')
+        if not _recall_target_loaded(loaded, target):
+            _require_recall_headroom()
+            _require_comfy_offline()
+            if _managed_ollama_listener(deadline) != listener:
+                raise SchedulerError('Ollama 监听进程已变化，拒绝加载')
+            _set_residence(keep, deadline)
+            while True:
+                loaded = _probe_ollama_loaded(deadline)
+                if loaded is None:
+                    raise SchedulerError('回召后 Ollama 离线，无法验证加载结果')
+                if _recall_target_loaded(loaded, target):
+                    break
+                _pause(deadline, 2)
+        free = gpu_free_mib()
+        if free is None or free < 3000:
+            raise SchedulerError(f'{OLLAMA_MODEL} 已列为驻留但物理显存状态异常 ({free} MiB)')
+        _require_comfy_offline()
+        if _managed_ollama_listener(deadline) != listener:
+            raise SchedulerError('Ollama 监听进程已变化，无法确认回召结果')
+        print(f'[recall] 已确认 {OLLAMA_MODEL} 已加载，ComfyUI 离线，空余显存 {free} MiB')
+        return True
     except (SchedulerError, ValueError) as exc:
-        print(f'[recall] {exc}', file=sys.stderr)
+        if on_error is None:
+            print(f'[recall] {exc}', file=sys.stderr)
+        else:
+            on_error(f'[recall] {exc}')
         return False
 
 
@@ -252,18 +491,36 @@ def _read_workflow(workflow_path):
 
 
 def _submit(prompt):
+    from gpu_coordination import TICKET_FILE
+    from gpu_handoff import mark_submission_started
+    from gpu_render import check_submit
     try:
-        response = _http_json(COMFY_URL + '/prompt', {'prompt': prompt}, timeout=30)
+        ticket = TICKET_FILE.read_text(encoding='ascii').strip()
+        if not ticket:
+            raise ValueError('GPU 提交凭证为空')
+        req = urllib.request.Request(COMFY_URL + '/prompt',
+            data=json.dumps({'prompt': prompt}).encode('utf-8'),
+            headers={'Content-Type':'application/json','X-DSH-GPU-Ticket':ticket})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    except (OSError, ValueError) as exc:
+        raise SchedulerError(f'无法准备 ComfyUI 提交: {exc}') from exc
+    check_submit()
+    mark_submission_started()  # An absent response now cannot rule out accepted work.
+    try:
+        with opener.open(req, timeout=30) as response:
+            result = json.load(response)
     except (OSError, HTTPException, ValueError) as exc:
         raise SchedulerError(f'ComfyUI 提交未确认: {exc}') from exc
-    prompt_id = response.get('prompt_id') if isinstance(response, dict) else None
-    if not isinstance(prompt_id, str) or not prompt_id.strip() or 'error' in response:
-        raise SchedulerError(f'ComfyUI 未确认 prompt_id: {response!r}')
+    prompt_id = result.get('prompt_id') if isinstance(result, dict) else None
+    if not isinstance(prompt_id, str) or not prompt_id.strip() or 'error' in result:
+        raise SchedulerError(f'ComfyUI 未确认 prompt_id: {result!r}')
     print(f'[submit] prompt_id = {prompt_id}', flush=True)
     return prompt_id
 
 
 def _wait_prompt(prompt_id, timeout):
+    from gpu_handoff import mark_submission_terminal
+
     deadline = time.monotonic() + timeout
     path = '/history/' + quote(prompt_id, safe='')
     while True:
@@ -280,10 +537,11 @@ def _wait_prompt(prompt_id, timeout):
             if not isinstance(status, dict):
                 raise SchedulerError('ComfyUI history 条目状态无效', code=2)
             if status.get('status_str') == 'error':
-                print(f'[run] ComfyUI 生成失败: {status!r}', file=sys.stderr)
-                return False
+                mark_submission_terminal()
+                raise SchedulerError(f'ComfyUI 生成失败 (prompt_id={prompt_id}): {status!r}')
             if status.get('status_str') == 'success' and status.get('completed') is True:
-                return True
+                mark_submission_terminal()
+                return
             raise SchedulerError(f'ComfyUI history 条目不是已知的终态: {status!r}', code=2)
         _pause(deadline, POLL_INTERVAL)
 
@@ -310,36 +568,30 @@ def do_wait(timeout=None):
 
 def _stop_and_recall(keep=None):
     keep = _recall_keep(keep)  # Validate before taking an otherwise idle service offline.
-    require_comfy_safe()
-    if not stop_comfy_if_idle():
+    if require_comfy_safe() == 'idle' and not stop_comfy_if_idle():
         raise SchedulerError('未能安全停止并确认 ComfyUI 离线，未执行回召', code=2)
     if not do_recall(keep):
         raise SchedulerError('未确认 Ollama 模型回召')
 
 
 def do_run(workflow_path, timeout=None):
-    """Hold one GPU session for the entire handoff, generation and verified recall."""
+    """Use the shared GPU handoff for legacy raw API workflow generation."""
+    from gpu_render import run_render
+
     prompt = _read_workflow(workflow_path)
     timeout = _timeout_or_default(timeout)
-    keep = _recall_keep(None)
-    with gpu_session():
-        require_comfy_safe()
-        if not do_release():
-            raise SchedulerError('未确认 Ollama 已释放显存，未启动生成')
-        if not ensure_comfy_started() or require_comfy_safe() != 'idle':
-            raise SchedulerError('未确认 ComfyUI 就绪，未提交工作流', code=2)
-        # ComfyUI startup may take time; independently used Ollama may have reloaded.
-        if not ollama_clear():
-            raise SchedulerError('未确认 Ollama 无驻留模型，未提交工作流')
+    _recall_keep(None)  # Reject invalid configuration before any GPU mutation.
+
+    def generate():
         prompt_id = _submit(prompt)
-        # In particular, no finally-recall on an ambiguous submission, timeout, or
-        # invalid history: generation may still be running or about to start.
-        succeeded = _wait_prompt(prompt_id, timeout)
-        _stop_and_recall(keep)
-        if not succeeded:
-            raise SchedulerError(f'生成失败 (prompt_id={prompt_id})，Ollama 已回召')
-        print(f'[run] 已确认生成完成并回召 Ollama: prompt_id = {prompt_id}')
+        _wait_prompt(prompt_id, timeout)
         return prompt_id
+
+    prompt_id, code = run_render(generate, tracks_submission=True)
+    if code:
+        raise SchedulerError('未确认生成成功并安全回召 Ollama，请检查上方错误和控制台', code=code)
+    print(f'[run] 已确认生成完成并回召 Ollama: prompt_id = {prompt_id}')
+    return prompt_id
 
 
 def gpu_used_mib():
@@ -394,7 +646,10 @@ def main(argv=None):
         elif args.cmd == 'run':
             do_run(args.workflow, args.timeout)
         else:
+            from gpu_handoff import require_reconciled_submission
+
             with gpu_session():
+                require_reconciled_submission()
                 if args.cmd == 'release':
                     require_comfy_safe()
                     if not do_release():
@@ -414,6 +669,8 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    # gpu_render imports this module by name and must see the same SchedulerError.
+    sys.modules['vram_scheduler'] = sys.modules[__name__]
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='replace')

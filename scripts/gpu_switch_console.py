@@ -4,17 +4,16 @@ GPU 模式切换控制台 (localhost:8199)。后台仅观察和告警，不操�
 
 手动切换与调度器共用 GPU 锁；ComfyUI 队列繁忙或状态未知时拒绝切换。
   Qwen 模式          = 验证 ComfyUI 已停止 -> 手动加载 Ollama 模型 (keep_alive 2h)
-  ComfyUI (H3) 模式  = 验证 Ollama 无驻留模型 -> 确保 ComfyUI 计划任务就绪
-  Qwen-Image 2.1 模式 = 同上 (共用同一 ComfyUI 实例，仅标签不同)
-切到 ComfyUI 不关闭 Ollama 服务；未使用 GPU 锁的外部 Ollama 客户端仍可重新加载模型。
+  启动 ComfyUI 服务   = 停止 Ollama -> 启动独占的 ComfyUI 服务
+H3 和 Qwen-Image 模型由受调度器保护的工作流加载。
 
 路由:
   GET  /                    控制台页面
-  GET  /api/status          JSON: 模式/服务健康/显存/队列
+  GET  /api/status          JSON: 模式/服务健康/显存/队列/GPU 锁/共享事务
   GET  /api/switch/log      JSON: 切换日志 (最近 20 条)
   POST /api/switch/qwen     切到 Qwen 模式 (同步, 约 40-60s)
-  POST /api/switch/comfyui  切到 ComfyUI 模式 (同步, 约 30-60s)
-  POST /api/switch/qwenimage 切到 Qwen-Image 2.1 模式 (同上)
+  POST /api/switch/comfyui  启动 ComfyUI 服务 (同步, 约 30-60s)
+  POST /api/switch/qwenimage 启动 ComfyUI 服务的兼容路由
 """
 import collections
 import json
@@ -24,10 +23,12 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from gpu_coordination import gpu_session, GpuBusy, comfy_state
 from gpu_coordination import (
-    COMFY_URL, OLLAMA_URL, comfy_snapshot, ensure_comfy_started, stop_comfy_if_idle,
+    COMFY_URL, OLLAMA_URL, GpuBusy, comfy_snapshot, comfy_state, gpu_free_mib,
+    gpu_lock_status, gpu_session, other_comfy_processes_present,
+    require_exclusive_gpu, start_comfy_exclusive, stop_comfy_if_idle,
 )
+from gpu_handoff import read_status, tracked_handoff
 from vram_scheduler import (
     OLLAMA_MODEL, SchedulerError, do_recall, do_release, ollama_loaded_models,
 )
@@ -62,16 +63,16 @@ def http_json(url, payload=None, timeout=5):
 
 def gpu_memory_mib():
     try:
-        result = subprocess.run(['nvidia-smi', '--query-gpu=memory.used,memory.total',
+        result = subprocess.run(['nvidia-smi', '--query-gpu=memory.used,memory.total,memory.free',
                                  '--format=csv,noheader,nounits'],
                                 capture_output=True, timeout=10, check=True,
                                 creationflags=NO_WINDOW)
-        used, total = map(int, result.stdout.decode().splitlines()[0].split(','))
-        if 0 <= used <= total and total > 0:
-            return used, total
+        used, total, free = map(int, result.stdout.decode().splitlines()[0].split(','))
+        if total > 0 and 0 <= used <= total and 0 <= free <= total:
+            return used, total, free
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         pass
-    return None, None
+    return None, None, None
 
 
 # /history 只表示最近执行记录，不能确认 ComfyUI 模型仍驻留显存。
@@ -201,9 +202,7 @@ def get_status():
         elif st['ollama'] is False:
             st['mode'] = 'idle'
 
-    st['gpu_used'], st['gpu_total'] = gpu_memory_mib()
-    if st['gpu_used'] is not None:
-        st['gpu_free'] = st['gpu_total'] - st['gpu_used']
+    st['gpu_used'], st['gpu_total'], st['gpu_free'] = gpu_memory_mib()
     st['guard'] = guard_alert(st)
     return st
 
@@ -217,19 +216,22 @@ def ollama_version_ok():
 
 
 # HTTP 状态只读缓存；网络探测由后台线程执行。
-_poll = {'st': None, 'ts': None, 'generation': 0}
+_poll = {'st': None, 'ts': None, 'generation': 0, 'refreshing': False}
+_poll_wakeup = threading.Event()
 POLL_INTERVAL = 3
 
 
 def invalidate_status():
     with _status_lock:
-        _poll.update(st=None, ts=None, generation=_poll['generation'] + 1)
+        _poll.update(refreshing=True, generation=_poll['generation'] + 1)
+    _poll_wakeup.set()
 
 
 def _poll_loop():
     last_alert = None
     while True:
         try:
+            _poll_wakeup.clear()
             with _status_lock:
                 generation = _poll['generation']
             sampled_at = time.monotonic()
@@ -237,7 +239,7 @@ def _poll_loop():
             with _status_lock:
                 valid = generation == _poll['generation']
                 if valid:
-                    _poll.update(st=st, ts=sampled_at)
+                    _poll.update(st=st, ts=sampled_at, refreshing=False)
             if valid:
                 alert = st['guard']
                 key = (alert['code'], st['comfy_state']) if alert else None
@@ -246,16 +248,43 @@ def _poll_loop():
                 last_alert = key
         except Exception as e:
             slerr('状态探测失败: ' + str(e)[:200])
-        time.sleep(POLL_INTERVAL)
+        _poll_wakeup.wait(POLL_INTERVAL)
+
+
+ACTIVE_PHASES = ('releasing', 'starting', 'preparing', 'generating', 'terminal', 'between_stages', 'recalling')
+HANDOFF_FIELDS = ('phase', 'target', 'failure', 'outcome', 'updated_at', 'source')
+
+
+def handoff_state(phase, lock):
+    if phase == 'failed':
+        return 'failed'
+    if phase in ACTIVE_PHASES:
+        # The lock, rather than the age of the record, tells us whether work still holds it.
+        return {'busy': 'active', 'free': 'failed'}.get(lock, 'unknown')
+    if phase in ('idle', 'finished'):
+        return {'busy': 'active', 'free': 'idle'}.get(lock, 'unknown')
+    return 'unknown'
 
 
 def status_json():
     with _status_lock:
-        st, ts = _poll['st'], _poll['ts']
+        st, ts, refreshing = _poll['st'], _poll['ts'], _poll['refreshing']
     st = dict(st) if st is not None else empty_status()
     st['age'] = round(time.monotonic() - ts, 1) if ts is not None else None
-    st['stale'] = ts is None or st['age'] > 15
+    st['stale'] = refreshing or ts is None or st['age'] > 15
     st['switching'] = _switch_lock.locked()
+
+    # Read live coordination state even when the background service snapshot is stale.
+    shared = read_status()
+    lock = gpu_lock_status()
+    if shared.get('phase') in ACTIVE_PHASES and lock == 'free':
+        # The handoff may have completed while the lock was being observed.
+        latest = read_status()
+        if latest != shared and latest.get('phase') in ACTIVE_PHASES:
+            lock = gpu_lock_status()
+        shared = latest
+    handoff = {field: shared.get(field) for field in HANDOFF_FIELDS}
+    st.update(handoff=handoff, gpu_lock=lock, handoff_state=handoff_state(handoff['phase'], lock))
     return st
 
 
@@ -277,26 +306,64 @@ def require_safe_comfy():
     return state
 
 
-def switch_to_qwen():
-    require_safe_comfy()
-    slog('切到 Qwen：验证 ComfyUI 已停止')
-    if not stop_comfy_if_idle():
-        raise SwitchError('comfy_stop_failed', '未能安全停止并确认 ComfyUI 离线；未加载 Qwen。')
-    slog('手动加载 Ollama 模型 (keep_alive 2h)')
-    if not do_recall(keep='2h'):
-        raise SwitchError('ollama_load_failed', 'ComfyUI 已停止，但未能确认 Ollama 模型加载成功。')
-    slog('切到 Qwen：已确认模型加载')
+def switch_to_qwen(handoff):
+    state = require_safe_comfy()
+    if state == 'idle' and not stop_comfy_if_idle():
+        raise SwitchError('comfy_not_offline', '未确认 ComfyUI 停止和显存释放；未回召。', 409)
+    if comfy_state() != 'offline' or other_comfy_processes_present() is not False:
+        raise SwitchError('comfy_not_offline', '未确认 ComfyUI 进程已退出；未回召。', 409)
+    try:
+        loaded = ollama_loaded_models()
+    except SchedulerError as exc:
+        raise SwitchError('ollama_unknown', '无法确认 Ollama 模型状态；未回召。') from exc
+    if loaded is None:
+        loaded = []  # Explicit local refusal. do_recall checks the port and processes.
+    elif not isinstance(loaded, list):
+        raise SwitchError('ollama_unknown', '无法确认 Ollama 模型状态；未回召。')
+    target = model_name(OLLAMA_MODEL)
+    if loaded and (len(loaded) != 1 or model_name(loaded[0]) != target):
+        raise SwitchError('ollama_other_model', 'Ollama 驻留列表不是唯一配置模型；拒绝继续。')
+    if loaded:
+        free = gpu_free_mib()
+        if free is None or free < 3000:
+            raise SwitchError('qwen_vram_unknown', f'Qwen4 已驻留但显存状态异常 ({free} MiB)；保持当前状态。', 409)
+        slog(f'切到 Qwen：Qwen4 已驻留且 ComfyUI 离线，空余显存 {free} MiB')
+        return
+    if not require_exclusive_gpu():
+        raise SwitchError('gpu_not_clear', '物理显存空闲不足/状态未知；未加载 Qwen。', 409)
+    slog('切到 Qwen：确认 ComfyUI 进程已退出、显存已释放')
+    handoff.set('recalling')
+    if not do_recall(keep='2h', on_error=slerr):
+        raise SwitchError('ollama_load_failed', 'Qwen4 回召失败。')
+    loaded = ollama_loaded_models()
+    if not isinstance(loaded, list):
+        raise SwitchError('ollama_unknown', '回召后无法确认 Ollama 模型状态。')
+    if not loaded:
+        raise SwitchError('ollama_load_failed', '回召后未检测到 Qwen4 驻留。')
+    if len(loaded) != 1 or model_name(loaded[0]) != target:
+        raise SwitchError('ollama_other_model', '回召后 Ollama 驻留列表不是唯一配置模型；拒绝继续。')
+    slog('切到 Qwen：已确认模型状态且 ComfyUI 离线')
 
 
-def switch_to_comfyui():
-    """H3 与 Qwen-Image 2.1 共用同一实例；保留 Ollama 服务。"""
-    require_safe_comfy()
-    slog('切到 ComfyUI：释放 Ollama 模型，保留 Ollama 服务')
+def switch_to_comfyui(handoff):
+    """Start the exclusive ComfyUI service after full Ollama process teardown."""
+    state = require_safe_comfy()
+    if state == 'idle':
+        if not stop_comfy_if_idle():
+            raise SwitchError('comfy_stop_failed', '未确认旧 ComfyUI 进程和显存已释放；未启动新实例。', 409)
+        # Do not treat a managed ComfyUI listener as a foreign process; start_comfy_exclusive will reject any leftover worker.
+        if comfy_state() != 'offline' or other_comfy_processes_present() is not False:
+            raise SwitchError('comfy_stop_failed', '未确认所有受管 ComfyUI worker 已退出；未启动新实例。', 409)
+    if comfy_state() != 'offline' or other_comfy_processes_present() is not False:
+        raise SwitchError('comfy_not_offline', '未确认 ComfyUI 已停止；未启动新实例。', 409)
+    slog('切到 ComfyUI：释放并停止 Ollama 服务')
+    handoff.allow_recovery()
     if not do_release():
-        raise SwitchError('ollama_release_failed', '未能确认 Ollama 已释放所有驻留模型；未请求启动 ComfyUI。')
-    if not ensure_comfy_started():
-        raise SwitchError('comfy_start_failed', 'Ollama 模型已释放，但未能确认 ComfyUI 就绪。')
-    slog('切到 ComfyUI：已确认服务就绪')
+        raise SwitchError('ollama_release_failed', '未确认 Ollama 服务和进程已退出；未启动 ComfyUI。')
+    handoff.set('starting')
+    if not start_comfy_exclusive(issue_ticket=False):
+        raise SwitchError('comfy_start_failed', '未确认 ComfyUI 独占就绪；请检查服务及显存状态。')
+    slog('ComfyUI 已就绪。模型由受调度器保护的工作流加载。')
 
 
 # ---------- 页面 ----------
@@ -318,6 +385,7 @@ PAGE = r"""<!doctype html>
   .row:last-of-type { border-bottom: none; }
   .k { color: #8b93a1; }
   .v { font-variant-numeric: tabular-nums; }
+  #handoff { max-width: 72%; overflow-wrap: anywhere; text-align: right; }
   .ok { color: #4ade80; } .bad { color: #f87171; } .warn { color: #fbbf24; }
   .bar { height: 10px; background: #262b33; border-radius: 5px; overflow: hidden; margin: 6px 0 2px; }
   .bar > div { height: 100%; background: linear-gradient(90deg, #34d399, #fbbf24, #f87171);
@@ -341,9 +409,11 @@ PAGE = r"""<!doctype html>
 <div class="card">
   <h1>GPU 切换控制台</h1>
   <div class="sub">手动切换 · 守卫仅告警，不会自动切换 <span id="stale"></span><br>
-    切到 ComfyUI 时保留 Ollama 服务；未使用 GPU 协调锁的客户端仍可重新加载模型。</div>
+    手动切换可启动 ComfyUI 服务。H3 和 Qwen-Image 模型由受调度器保护的工作流加载。</div>
 
   <div class="row"><span class="k">观测状态</span><span class="v mode" id="mode">…</span></div>
+  <div class="row"><span class="k">GPU 协调锁</span><span class="v" id="gpu-lock">…</span></div>
+  <div class="row"><span class="k">共享切换事务</span><span class="v" id="handoff">…</span></div>
   <div class="row"><span class="k">Ollama 服务</span><span class="v" id="ollama">…</span></div>
   <div class="row"><span class="k">配置的 Ollama 模型</span><span class="v" id="qwen">…</span></div>
   <div class="row"><span class="k">ComfyUI</span><span class="v" id="comfy">…</span></div>
@@ -353,9 +423,8 @@ PAGE = r"""<!doctype html>
   <div class="bar"><div id="gpubar" style="width:0%"></div></div>
 
   <div class="btns">
-    <button id="btn-qwen" class="primary">切到 Qwen4</button>
-    <button id="btn-comfy">切到 ComfyUI (H3)</button>
-    <button id="btn-img">切到 Qwen-Image 2.1</button>
+    <button id="btn-qwen" class="primary" disabled>切到 Qwen4</button>
+    <button id="btn-comfy" disabled>仅启动 ComfyUI 服务</button>
   </div>
   <div id="msg" role="status"></div>
   <div id="guard" class="warn" role="status"></div>
@@ -365,7 +434,7 @@ PAGE = r"""<!doctype html>
 <script>
 const $ = id => document.getElementById(id);
 let requestPending = false;
-let serverSwitching = false;
+let switchBlocked = true;
 let statusRequest = 0;
 
 function showState(id, value, yes, no) {
@@ -396,8 +465,47 @@ function comfyModelText(s) {
   return detail ? label + ' (' + detail + ')' : label;
 }
 
+const HANDOFF_PHASES = {
+  releasing: '释放显存', starting: '启动服务', preparing: '准备工作流', generating: '生成中',
+  terminal: '任务已结束', between_stages: '阶段间切换', recalling: '回召 Qwen4'
+};
+const HANDOFF_TARGETS = {qwen: 'Qwen4', comfyui: 'ComfyUI 服务', h3: 'MiniMax H3', qwenimage: 'Qwen-Image 2.1'};
+const HANDOFF_OUTCOMES = {
+  qwen4_restored: '已恢复 Qwen4', unsafe_state_for_recovery: '当前条件不允许安全恢复',
+  recall_failed: 'Qwen4 恢复失败', recovery_not_permitted: '本次事务未执行自动恢复',
+  submission_unknown: '提交结果待核对', recovery_error: '恢复检查失败'
+};
+const LOCK_LABELS = {busy: '占用中', free: '空闲', unknown: '未知'};
+
+function showHandoff(s) {
+  const lock = $('gpu-lock');
+  lock.textContent = LOCK_LABELS[s.gpu_lock] || LOCK_LABELS.unknown;
+  lock.className = 'v ' + (s.gpu_lock === 'free' ? 'ok' : 'warn');
+
+  const t = s.handoff || {};
+  const state = s.handoff_state;
+  const label = {
+    idle: '空闲', active: '进行中', failed: t.phase === 'failed' ? '失败' : '中断（GPU 锁已释放）',
+    unknown: '无法确认'
+  }[state] || '无法确认';
+  const details = [label];
+  if (t.phase === 'finished' && state === 'idle') details.push('上次已完成');
+  if (Object.hasOwn(HANDOFF_PHASES, t.phase)) details.push(HANDOFF_PHASES[t.phase]);
+  if (t.target) details.push(Object.hasOwn(HANDOFF_TARGETS, t.target) ? HANDOFF_TARGETS[t.target] : t.target);
+  if (t.source) details.push(t.source === 'console' ? '手动切换' : t.source);
+  if (t.failure) details.push(t.failure);
+  if (t.outcome && t.outcome !== 'complete') {
+    details.push(Object.hasOwn(HANDOFF_OUTCOMES, t.outcome) ? HANDOFF_OUTCOMES[t.outcome] : t.outcome);
+  }
+  const updated = Date.parse(t.updated_at);
+  if (Number.isFinite(updated)) details.push(new Date(updated).toLocaleString());
+  $('handoff').textContent = details.filter(Boolean).join(' · ');
+  $('handoff').className = 'v ' + (state === 'failed' ? 'bad' : state === 'idle' ? 'ok' : 'warn');
+
+}
+
 function updateButtons() {
-  for (const id of ['btn-qwen', 'btn-comfy', 'btn-img']) $(id).disabled = requestPending || serverSwitching;
+  for (const id of ['btn-qwen', 'btn-comfy']) $(id).disabled = requestPending || switchBlocked;
 }
 
 async function refresh() {
@@ -408,6 +516,7 @@ async function refresh() {
     const s = await r.json();
     if (id !== statusRequest) return;
     $('mode').textContent = MODES[s.mode] || MODES.unknown;
+    showHandoff(s);
     showState('ollama', s.ollama, 'API 可达', '离线');
     showState('qwen', s.qwen_loaded, '已加载', '未加载');
     showState('comfy', s.comfyui, '队列 API 可达', '离线');
@@ -418,11 +527,18 @@ async function refresh() {
       ? (s.gpu_used + ' / ' + s.gpu_total + ' MiB · 空闲 ' + s.gpu_free + ' MiB') : '未知';
     $('gpubar').style.width = s.gpu_used != null ? (s.gpu_used / s.gpu_total * 100) + '%' : '0%';
     $('stale').textContent = s.stale ? '· 等待最新探测' : s.switching ? '· 正在手动切换' : '';
-    $('guard').textContent = s.guard ? s.guard.message : '';
-    serverSwitching = !!s.switching;
+    const pending = s.handoff?.outcome === 'submission_unknown' || s.handoff?.phase === 'generating';
+    const unresolved = pending && s.comfy_state !== 'offline';
+    $('guard').textContent = unresolved ? '提交结果未确认；空闲队列不代表请求未提交，暂不能切换。'
+      : s.guard ? s.guard.message : '';
+    switchBlocked = !!s.switching || s.gpu_lock !== 'free' || unresolved || s.handoff?.phase === 'unknown';
     updateButtons();
   } catch (e) {
-    if (id === statusRequest) $('stale').textContent = '· 控制台状态请求失败';
+    if (id !== statusRequest) return;
+    $('stale').textContent = '· 控制台状态请求失败';
+    showHandoff({});
+    switchBlocked = true;
+    updateButtons();
   }
 }
 
@@ -443,7 +559,7 @@ async function refreshLog() {
 }
 
 async function doSwitch(target, label) {
-  if (requestPending || serverSwitching) return;
+  if (requestPending || switchBlocked) return;
   requestPending = true;
   updateButtons();
   $('msg').textContent = label + ' 中…';
@@ -462,8 +578,7 @@ async function doSwitch(target, label) {
 }
 
 $('btn-qwen').onclick  = () => doSwitch('qwen', '切到 Qwen4');
-$('btn-comfy').onclick = () => doSwitch('comfyui', '切到 ComfyUI (H3)');
-$('btn-img').onclick   = () => doSwitch('qwenimage', '切到 Qwen-Image 2.1');
+$('btn-comfy').onclick = () => doSwitch('comfyui', '启动 ComfyUI 服务');
 
 refresh(); refreshLog();
 setInterval(refresh, 3000);
@@ -501,6 +616,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, '{"error":"not found"}')
             return
 
+        if target == 'qwenimage':
+            target = 'comfyui'  # Compatibility route, not a distinct GPU target.
+
         error = None
         if not _switch_lock.acquire(blocking=False):
             error = SwitchError('gpu_busy', '已有 GPU 切换正在进行；请稍后再试。', 409)
@@ -509,10 +627,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with gpu_session():
                     entered = True
-                    if target == 'qwen':
-                        switch_to_qwen()
-                    else:
-                        switch_to_comfyui()
+                    with tracked_handoff(source='console', target=target) as handoff:
+                        if target == 'qwen':
+                            switch_to_qwen(handoff)
+                        else:
+                            switch_to_comfyui(handoff)
             except GpuBusy:
                 error = SwitchError('gpu_busy', 'GPU 正由其他协作任务使用；请稍后再试。', 409)
             except SwitchError as e:
