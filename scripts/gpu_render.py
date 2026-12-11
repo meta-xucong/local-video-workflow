@@ -1,9 +1,9 @@
 """Shared image/video GPU transaction."""
 from gpu_coordination import (GpuBusy, gpu_lock_held_by_current_process,
-                              gpu_session, require_comfy_safe, require_exclusive_gpu,
+                              gpu_session, gpu_submission_fence, require_comfy_safe, require_exclusive_gpu,
                               start_comfy_exclusive, stop_comfy_if_idle)
 from gpu_handoff import active_tracker, require_reconciled_submission, tracked_handoff
-from vram_scheduler import (SchedulerError, do_recall, do_release, ollama_clear,
+from vram_scheduler import (SchedulerError, _recall_keep, do_recall, do_release, ollama_clear,
                             _ollama_process_present)
 
 
@@ -45,17 +45,19 @@ def run_render(generate, *, scheduled=True, require_ready=False, hold_gpu=False,
     try:
         if not scheduled:
             raise GpuBusy('严格互斥模式禁止 --no-scheduler（旧 1.0 手动模式已停用）')
+        if not hold_gpu:
+            _recall_keep(None)
         if hold_gpu:
-            if (not gpu_lock_held_by_current_process() or require_comfy_safe() != 'idle'
-                    or _ollama_process_present() is not False
-                    or not require_exclusive_gpu()):
-                raise GpuBusy('长链子任务的 GPU 前置条件/父锁/三模型互斥不满足')
-            tx = active_tracker()
-            if tx is not None:
-                require_reconciled_submission()
-                return _generate_tracked(generate, tx, tracks_submission), 0
-            with tracked_handoff(source='renderer-stage', target='comfyui') as tx:
-                return _generate_tracked(generate, tx, tracks_submission), 0
+            with gpu_submission_fence():
+                if (require_comfy_safe() != 'idle' or _ollama_process_present() is not False
+                        or not require_exclusive_gpu()):
+                    raise GpuBusy('长链子任务的 GPU 前置条件/三模型互斥不满足')
+                tx = active_tracker()
+                if tx is not None:
+                    require_reconciled_submission()
+                    return _generate_tracked(generate, tx, tracks_submission), 0
+                with tracked_handoff(source='renderer-stage', target='comfyui') as tx:
+                    return _generate_tracked(generate, tx, tracks_submission), 0
         with gpu_session():
             state = require_comfy_safe()
             if state not in ('idle', 'offline'):

@@ -4,7 +4,7 @@ from gpu_coordination import (GpuBusy, gpu_session, gpu_lock_held_by_current_pro
                               require_comfy_safe, stop_comfy_if_idle, start_comfy_exclusive,
                               gpu_free_mib, other_comfy_processes_present)
 from gpu_handoff import active_tracker, require_reconciled_submission, tracked_handoff
-from vram_scheduler import (do_release, do_recall, SchedulerError,
+from vram_scheduler import (do_release, do_recall, SchedulerError, _recall_keep,
                             _ollama_process_present, _ollama_port_free)
 
 
@@ -50,6 +50,7 @@ def finish_stage():
 def chain_session():
     """Hold shared OS lock for full chain; restore Qwen only after safe teardown."""
     with gpu_session():
+        _recall_keep(None)
         state = require_comfy_safe()
         if state not in ('idle', 'offline'):
             raise SchedulerError(f'ComfyUI 状态 {state}，拒绝开始 GPU 链')

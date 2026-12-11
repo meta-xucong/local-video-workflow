@@ -129,11 +129,11 @@ python scripts\qwen_pipeline.py --design-file .\video-design.json --confirm-imag
 
 自动生成与手动切换共享系统级跨进程锁。队列忙、状态未知或锁占用时不会抢占任务。此互斥面向同一用户下按约定运行的本地工具，不隔离不同用户或手工启动的其他 GPU 程序。
 
-两个按钮：**切到 Qwen4** / **仅启动 ComfyUI 服务**。H3 和 Qwen-Image 共用 ComfyUI；点击启动服务不会加载模型，提交工作流时才加载。
+两个按钮：**切到 Qwen4** / **仅启动 ComfyUI 服务**。后者会确认 Ollama 模型卸载、服务退出，再启动独占 ComfyUI；不会签发工作流提交 ticket，也不会加载 H3 或 Qwen-Image。实际生成应由调度脚本发起。
 
-页面显示服务、模型、队列、显存、GPU 锁和跨进程切换阶段。提交前失败且具备安全条件时，自动回召 Qwen4。若 POST 已尝试但终态未知，不因队列为空而自动停服务：先核对服务日志及任务记录；在无法确认时保留现场。服务退出且未见遗留工作进程后，允许新的切换。
+页面分别显示探测快照和 GPU 事务记录的新鲜度；活动状态以实时 GPU 锁为准。提交前失败且具备安全条件时，自动回召 Qwen4。若 POST 已尝试但终态未知，不能以队列为空作为证据；先运行 `python scripts\vram_scheduler.py reconcile`，核对成功后再切换。
 
-API：`GET /api/status`、`GET /api/switch/log`、`POST /api/switch/{qwen,comfyui,qwenimage}`。
+API：`GET /api/status`、`GET /api/switch/log`、`POST /api/switch/qwen`、`POST /api/switch/comfyui`。`POST /api/switch/qwenimage` 只是服务预启动的旧版兼容路由，不代表加载图片模型。
 
 > `GPU_Console` 计划任务指向**安装目录**的脚本。升级后必须同步：
 > ```powershell

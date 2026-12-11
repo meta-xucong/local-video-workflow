@@ -37,7 +37,8 @@ import urllib.error
 import uuid
 
 from gpu_coordination import COMFY_URL as BASE, TICKET_FILE, open_api
-from gpu_handoff import mark_submission_started, mark_submission_terminal
+from gpu_coordination import gpu_submission_fence
+from gpu_handoff import mark_submission_started, mark_submission_terminal, terminal_history_result
 from gpu_render import check_submit, run_render
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WF_PATH = os.path.join(SKILL_DIR, 'assets', 'QwenImage_workflow.json')
@@ -254,8 +255,8 @@ def generate(args, prompt):
     print(f"尺寸: {args.width or 1024}x{args.height or 1024}  steps: {args.steps or 20}  cfg: {args.cfg or 2.5}")
     print(f"模型: {args.unet or DEFAULT_UNET}")
 
-    check_submit()
-    payload = json.dumps({'prompt': prompt, 'client_id': 'qwen-img-run'}).encode('utf-8')
+    pid = str(uuid.uuid4())
+    payload = json.dumps({'prompt': prompt, 'client_id': 'qwen-img-run', 'prompt_id': pid}).encode('utf-8')
     try:
         ticket = TICKET_FILE.read_text(encoding='ascii').strip()
     except OSError as exc:
@@ -264,18 +265,19 @@ def generate(args, prompt):
     req = urllib.request.Request(f'{BASE}/prompt', data=payload,
                                  headers={'Content-Type': 'application/json',
                                           'X-DSH-GPU-Ticket': ticket})
-    mark_submission_started()
     try:
-        with open_api(req, timeout=30) as resp:
-            result = json.loads(resp.read().decode('utf-8'))
+        with gpu_submission_fence():
+            check_submit()
+            mark_submission_started(pid)
+            with open_api(req, timeout=30) as resp:
+                result = json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         print(f'\n❌ HTTP {e.code}:')
         print(e.read().decode('utf-8', errors='replace')[:1500])
         sys.exit(1 if e.code in (400, 422) else 4)
-    if not isinstance(result, dict) or not isinstance(result.get('prompt_id'), str) or not result['prompt_id']:
+    if not isinstance(result, dict) or result.get('prompt_id') != pid or 'error' in result:
         print('❌ 提交失败:', json.dumps(result, ensure_ascii=False)[:800])
         sys.exit(4)
-    pid = result['prompt_id']
     print(f'\n✅ 已受理  prompt_id={pid}\n⏳ 生成中...')
 
     # 轮询
@@ -296,14 +298,14 @@ def generate(args, prompt):
             continue
         entry = h[pid]
         status = entry.get('status', {})
-        s = status.get('status_str', '')
-        if s == 'success' and status.get('completed') is True:
-            mark_submission_terminal()
+        s = terminal_history_result(h, pid)
+        if s == 'success':
+            mark_submission_terminal(pid)
             elapsed = int(time.time() - start)
             print(f'\n✅ 生成成功! 耗时 {elapsed}s')
             return find_image(entry)
         elif s == 'error':
-            mark_submission_terminal()
+            mark_submission_terminal(pid)
             print('\n❌ 生成失败:')
             print(json.dumps(entry.get('status', {}), ensure_ascii=False)[:1500])
             sys.exit(1)
