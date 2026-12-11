@@ -203,22 +203,22 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --ste
 | 按钮 | POST 路由 | 物理动作 | 用途 |
 |---|---|---|---|
 | 切到 Qwen4 | `/api/switch/qwen` | 停 ComfyUI → 起 Ollama → 预热加载 qwen4 (keep_alive 2h) | 设计/对话 |
-| 切到 ComfyUI (H3) | `/api/switch/comfyui` | 验证卸载 Ollama 模型（保留服务）→ 拉起/确认 ComfyUI_H3 | 视频生成 |
-| 切到 Qwen-Image 2.1 | `/api/switch/qwenimage` | 同上（与 H3 共用同一 ComfyUI 实例，仅语义不同） | 图片生成 |
+| 仅启动 ComfyUI 服务 | `/api/switch/comfyui` | 验证 Ollama 模型卸载和服务退出 → 启动独占 ComfyUI；不签发提交 ticket、不加载 H3 或 Qwen-Image | 手动预启动 |
+| 无独立按钮 | `/api/switch/qwenimage` | 与 `/api/switch/comfyui` 相同，仅为旧客户端兼容 | 手动预启动 |
 
 ### API 路由
 
 | 路由 | 说明 |
 |---|---|
 | `GET /` | 控制台页面（深色主题，3s 自动刷新） |
-| `GET /api/status` | 模式 / 服务健康 / 显存 / 队列 / `comfyui_ready` / `gpu_free` |
+| `GET /api/status` | 只读状态：模式、服务健康、显存、队列、GPU 锁、事务记录及切换禁用原因 `switch_block_reason`。顶层 `stale` 指探测快照；`handoff.stale` / `handoff.age_seconds` 指事务记录，是否正在执行仍以 GPU 锁为准。 |
 | `GET /api/switch/log` | 切换日志（最近 20 条，含时间戳与错误级别） |
 | `POST /api/switch/{qwen,comfyui,qwenimage}` | 同步切换（409 = 锁被占用或队列繁忙；队列未知时拒绝） |
 
 ### 手动恢复流程（意外时）
 
 1. 看右侧浏览器控制台状态：`mode`、`qwen_loaded`、`comfyui`、`gpu_used`、切换日志。
-2. 该在 Qwen 却显示 ComfyUI → 点「切到 Qwen4」；该在 ComfyUI 却显示 Qwen → 点对应按钮。
+2. 该在 Qwen 却显示 ComfyUI → 点「切到 Qwen4」。只想预启动服务 → 点「仅启动 ComfyUI 服务」；实际生成走调度脚本。事务显示提交结果未知时，先运行 `python scripts\vram_scheduler.py reconcile`，核对成功后再切换。
 3. 切换期间按钮禁用、显示进度；完成后状态行恢复。
 4. 控制台本身挂了 → `scripts\gpu_console_launch.bat`（或 `schtasks /Run /TN "GPU_Console"`）。
 5. 切换日志里有 `error` 行 → 对照 `references\troubleshooting.md`。

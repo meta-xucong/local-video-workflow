@@ -78,14 +78,14 @@ def _model_key(name):
     return name if ':' in name.rsplit('/', 1)[-1] else name + ':latest'
 
 
-def ollama_loaded_models(timeout=API_TIMEOUT):
-    """Return resident names, or None for confirmed local refusal; raise if unknown."""
+def _ollama_model_snapshot(timeout=API_TIMEOUT):
+    """Return (name, size_vram) pairs, or None for confirmed local refusal."""
     try:
         result = _http_json(OLLAMA_URL + '/api/ps', timeout=timeout)
         if (not isinstance(result, dict) or 'error' in result
                 or not isinstance(result.get('models'), list)):
             raise ValueError('models 字段不是有效列表')
-        names = []
+        models = []
         for model in result['models']:
             if not isinstance(model, dict):
                 raise ValueError('models 包含无效条目')
@@ -93,12 +93,18 @@ def ollama_loaded_models(timeout=API_TIMEOUT):
             key = _model_key(name)
             if 'name' in model and _model_key(model['name']) != key:
                 raise ValueError('模型条目中的 model 和 name 不一致')
-            names.append(name)
-        return names
+            models.append((name, model.get('size_vram')))
+        return models
     except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
         if confirmed_refusal(OLLAMA_URL, exc):
             return None
         raise SchedulerError(f'无法确认 Ollama /api/ps 状态: {exc}', code=2) from exc
+
+
+def ollama_loaded_models(timeout=API_TIMEOUT):
+    """Return loaded names for admission/release; CPU-only models still count."""
+    models = _ollama_model_snapshot(timeout)
+    return None if models is None else [name for name, _ in models]
 
 
 def ollama_clear():
@@ -273,7 +279,7 @@ if (-not $p.WaitForExit(5000)) {{ throw 'listener exit timed out' }}'''
     return False
 
 
-def do_release():
+def do_release(*, on_error=None):
     """Unload Ollama and stop its service, verifying endpoint/process/VRAM release."""
     try:
         from comfy_interlock import require_managed_guard
@@ -325,8 +331,11 @@ def do_release():
             if others:
                 raise SchedulerError(f'检测到其他 Ollama 模型仍驻留: {others}')
             _pause(deadline, 1)
-    except (SchedulerError, OSError, subprocess.SubprocessError, ValueError) as exc:
-        print(f'[release] {exc}', file=sys.stderr)
+    except (SchedulerError, GpuBusy, OSError, subprocess.SubprocessError, ValueError) as exc:
+        if on_error is None:
+            print(f'[release] {exc}', file=sys.stderr)
+        else:
+            on_error(f'[release] {exc}')
         return False
 
 
@@ -356,7 +365,7 @@ def _start_ollama(deadline):
         if process.poll() is not None:
             raise SchedulerError('Ollama 启动进程已退出，服务仍未就绪', code=2)
         try:
-            loaded = ollama_loaded_models(timeout=_remaining(start_deadline, API_TIMEOUT))
+            loaded = _ollama_model_snapshot(timeout=_remaining(start_deadline, API_TIMEOUT))
         except SchedulerError as exc:
             if not _is_transient_ollama_probe_error(exc):
                 raise
@@ -401,7 +410,7 @@ def _probe_ollama_loaded(deadline):
     """Retry only temporary /api/ps timeouts within the active recall deadline."""
     while True:
         try:
-            return ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
+            return _ollama_model_snapshot(timeout=_remaining(deadline, API_TIMEOUT))
         except SchedulerError as exc:
             if not _is_transient_ollama_probe_error(exc):
                 raise
@@ -413,14 +422,20 @@ def _require_comfy_offline():
         raise SchedulerError('未确认 ComfyUI 离线且工作进程全部退出，无法安全回召')
 
 
-def _recall_target_loaded(loaded, target):
+def _recall_target_vram(loaded, target):
+    """Return GPU bytes for the sole target, or None for an empty snapshot."""
     if not isinstance(loaded, list):
         raise SchedulerError('无法确认 Ollama 驻留列表')
     if loaded == []:
-        return False
-    if len(loaded) != 1 or _model_key(loaded[0]) != target:
-        raise SchedulerError(f'Ollama 驻留列表不是唯一目标模型，无法安全回召: {loaded}')
-    return True
+        return None
+    if len(loaded) != 1 or _model_key(loaded[0][0]) != target:
+        raise SchedulerError(f'Ollama 驻留列表不是唯一目标模型，无法安全回召: {[name for name, _ in loaded]}')
+    _, size_vram = loaded[0]
+    if type(size_vram) is not int or size_vram < 0:
+        raise SchedulerError('Ollama /api/ps 未返回有效的 size_vram，无法确认目标模型 GPU 驻留')
+    if size_vram == 0:
+        raise SchedulerError('目标模型仅驻留在 CPU (size_vram=0)，无法确认 GPU 回召')
+    return size_vram
 
 
 def _require_recall_headroom():
@@ -447,26 +462,34 @@ def do_recall(keep=None, *, on_error=None):
         listener = _managed_ollama_listener(deadline)
         if listener is None:
             raise SchedulerError('无法确认 Ollama 监听进程归属，拒绝回召')
-        if not _recall_target_loaded(loaded, target):
+        resident_vram = _recall_target_vram(loaded, target)
+        if resident_vram is None:
             _require_recall_headroom()
-            _require_comfy_offline()
-            if _managed_ollama_listener(deadline) != listener:
-                raise SchedulerError('Ollama 监听进程已变化，拒绝加载')
-            _set_residence(keep, deadline)
-            while True:
-                loaded = _probe_ollama_loaded(deadline)
-                if loaded is None:
-                    raise SchedulerError('回召后 Ollama 离线，无法验证加载结果')
-                if _recall_target_loaded(loaded, target):
-                    break
-                _pause(deadline, 2)
+        else:
+            free = gpu_free_mib()
+            if free is None or free < 3000:
+                raise SchedulerError(f'{OLLAMA_MODEL} 已列为驻留但物理显存状态异常 ({free} MiB)')
+        _require_comfy_offline()
+        if _managed_ollama_listener(deadline) != listener:
+            raise SchedulerError('Ollama 监听进程已变化，拒绝加载或续租')
+        # An empty /api/generate request refreshes keep_alive even for a loaded model.
+        _set_residence(keep, deadline)
+        while True:
+            loaded = _probe_ollama_loaded(deadline)
+            if loaded is None:
+                raise SchedulerError('回召后 Ollama 离线，无法验证加载结果')
+            resident_vram = _recall_target_vram(loaded, target)
+            if resident_vram is not None:
+                break
+            _pause(deadline, 2)
         free = gpu_free_mib()
         if free is None or free < 3000:
             raise SchedulerError(f'{OLLAMA_MODEL} 已列为驻留但物理显存状态异常 ({free} MiB)')
         _require_comfy_offline()
         if _managed_ollama_listener(deadline) != listener:
             raise SchedulerError('Ollama 监听进程已变化，无法确认回召结果')
-        print(f'[recall] 已确认 {OLLAMA_MODEL} 已加载，ComfyUI 离线，空余显存 {free} MiB')
+        print(f'[recall] 已确认 {OLLAMA_MODEL} GPU 驻留 (size_vram={resident_vram} 字节)，'
+              f'ComfyUI 离线，空余显存 {free} MiB')
         return True
     except (SchedulerError, ValueError) as exc:
         if on_error is None:
@@ -491,35 +514,38 @@ def _read_workflow(workflow_path):
 
 
 def _submit(prompt):
-    from gpu_coordination import TICKET_FILE
+    from uuid import uuid4
+
+    from gpu_coordination import TICKET_FILE, gpu_submission_fence
     from gpu_handoff import mark_submission_started
     from gpu_render import check_submit
+    prompt_id = str(uuid4())
     try:
         ticket = TICKET_FILE.read_text(encoding='ascii').strip()
         if not ticket:
             raise ValueError('GPU 提交凭证为空')
         req = urllib.request.Request(COMFY_URL + '/prompt',
-            data=json.dumps({'prompt': prompt}).encode('utf-8'),
+            data=json.dumps({'prompt': prompt, 'prompt_id': prompt_id}).encode('utf-8'),
             headers={'Content-Type':'application/json','X-DSH-GPU-Ticket':ticket})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     except (OSError, ValueError) as exc:
         raise SchedulerError(f'无法准备 ComfyUI 提交: {exc}') from exc
-    check_submit()
-    mark_submission_started()  # An absent response now cannot rule out accepted work.
     try:
-        with opener.open(req, timeout=30) as response:
-            result = json.load(response)
+        with gpu_submission_fence():
+            check_submit()  # Revalidate admission while holding the orphan-surviving fence.
+            mark_submission_started(prompt_id)  # Retain the ID even if the POST response is lost.
+            with opener.open(req, timeout=30) as response:
+                result = json.load(response)
     except (OSError, HTTPException, ValueError) as exc:
         raise SchedulerError(f'ComfyUI 提交未确认: {exc}') from exc
-    prompt_id = result.get('prompt_id') if isinstance(result, dict) else None
-    if not isinstance(prompt_id, str) or not prompt_id.strip() or 'error' in result:
+    if not isinstance(result, dict) or result.get('prompt_id') != prompt_id or 'error' in result:
         raise SchedulerError(f'ComfyUI 未确认 prompt_id: {result!r}')
     print(f'[submit] prompt_id = {prompt_id}', flush=True)
     return prompt_id
 
 
 def _wait_prompt(prompt_id, timeout):
-    from gpu_handoff import mark_submission_terminal
+    from gpu_handoff import mark_submission_terminal, terminal_history_result
 
     deadline = time.monotonic() + timeout
     path = '/history/' + quote(prompt_id, safe='')
@@ -534,13 +560,12 @@ def _wait_prompt(prompt_id, timeout):
         if prompt_id in full:
             entry = full[prompt_id]
             status = entry.get('status') if isinstance(entry, dict) else None
-            if not isinstance(status, dict):
-                raise SchedulerError('ComfyUI history 条目状态无效', code=2)
-            if status.get('status_str') == 'error':
-                mark_submission_terminal()
+            terminal = terminal_history_result(full, prompt_id)
+            if terminal == 'error':
+                mark_submission_terminal(prompt_id)
                 raise SchedulerError(f'ComfyUI 生成失败 (prompt_id={prompt_id}): {status!r}')
-            if status.get('status_str') == 'success' and status.get('completed') is True:
-                mark_submission_terminal()
+            if terminal == 'success':
+                mark_submission_terminal(prompt_id)
                 return
             raise SchedulerError(f'ComfyUI history 条目不是已知的终态: {status!r}', code=2)
         _pause(deadline, POLL_INTERVAL)
@@ -623,6 +648,8 @@ def main(argv=None):
     sub.add_parser('release', help='手动释放 Ollama 模型，不保留 GPU 锁')
     recall = sub.add_parser('recall', help='安全停止 ComfyUI 后回召 Ollama 模型')
     recall.add_argument('--keep', default=None, help=f'keep_alive 时长 (默认 {RECALL_KEEP})')
+    reconcile = sub.add_parser('reconcile', help='根据提交记录和受管 ComfyUI 核实上次提交')
+    reconcile.add_argument('--prompt-id', help='若提供，则必须与当前事务记录的 UUID 一致')
     submit = sub.add_parser('submit', help='已停用；请使用 run')
     submit.add_argument('--workflow', required=True)
     wait = sub.add_parser('wait', help='只读观察 ComfyUI 队列')
@@ -643,6 +670,12 @@ def main(argv=None):
             print('[wait] ComfyUI 队列空闲')
         elif args.cmd == 'submit':
             raise SchedulerError('独立 submit 已禁用；请使用 run --workflow ... 以在同一 GPU 锁下切换及生成')
+        elif args.cmd == 'reconcile':
+            from gpu_handoff import reconcile_submission
+
+            with gpu_session():
+                state = reconcile_submission(args.prompt_id)
+            print(json.dumps(state, ensure_ascii=False, sort_keys=True))
         elif args.cmd == 'run':
             do_run(args.workflow, args.timeout)
         else:

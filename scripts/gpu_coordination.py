@@ -1,11 +1,12 @@
 """Conservative single-GPU admission for cooperating local entry points."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import json
 import os
 import secrets
 from pathlib import Path
 import subprocess
+from threading import local
 import time
 from http.client import HTTPException
 from urllib.parse import urlsplit
@@ -32,32 +33,84 @@ class GpuBusy(Exception):
     """Another operation holds the GPU, or the current owner is not safe to disturb."""
 
 
-def gpu_lock_status():
-    """Sample admission without changing runtime files or holding the lock."""
+def _lock_handle(handle):
+    if os.name == 'nt':
+        import msvcrt
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _lock_conflict(exc):
+    return exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+
+
+def _lock_status(path):
     try:
-        with LOCK_FILE.open('r+b') as handle:
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with path.open('r+b') as handle:
+            try:
+                _lock_handle(handle)
+            except OSError as exc:
+                return 'busy' if _lock_conflict(exc) else 'unknown'
     except FileNotFoundError:
         return 'free'
-    except PermissionError as exc:
-        # Permission to open the file is not evidence of a competing writer.
-        if 'handle' not in locals():
-            return 'unknown'
-        return 'busy' if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) else 'unknown'
-    except OSError as exc:
-        return 'busy' if 'handle' in locals() and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) else 'unknown'
+    except OSError:
+        return 'unknown'
     return 'free'
+
+
+def _submission_lock_path():
+    return LOCK_FILE.with_suffix('.submission.lock')
+
+
+def gpu_lock_status():
+    """Include a delegated operation which can outlive its parent lease."""
+    fence = _submission_lock_path()
+    try:
+        # All primary-lock probes take the fence, including on legacy installs.
+        with _exclusive_lock(fence):
+            return _lock_status(LOCK_FILE)
+    except FileNotFoundError:
+        return 'free' if not LOCK_FILE.exists() else 'unknown'
+    except GpuBusy:
+        return 'busy'
+    except OSError:
+        return 'unknown'
+
+
+@contextmanager
+def _exclusive_lock(path, *, create=True):
+    flags = os.O_RDWR | getattr(os, 'O_BINARY', 0)
+    fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    with os.fdopen(fd, 'r+b', buffering=0) as handle:
+        try:
+            _lock_handle(handle)
+        except OSError as exc:
+            if _lock_conflict(exc):
+                raise GpuBusy('GPU 由另一操作占用，未执行切换') from exc
+            raise
+        yield handle
 
 
 def gpu_lock_held_by_current_process():
     """Require the capability inherited from the process holding the GPU lock."""
+    if getattr(_delegated, 'pid', None) == os.getpid():
+        return True
+    if not os.environ.get('LOCAL_VIDEO_GPU_LEASE'):
+        return False
+    try:
+        with _exclusive_lock(_submission_lock_path(), create=False):
+            return _session_lease_matches()
+    except (GpuBusy, OSError):
+        return False
+
+
+def _session_lease_matches():
+    # Every primary-lock probe uses the fence, so a transient probe cannot be
+    # mistaken for a live session owning an old lease.
     lease = os.environ.get('LOCAL_VIDEO_GPU_LEASE')
-    if not lease or gpu_lock_status() != 'busy':
+    if not lease or _lock_status(LOCK_FILE) != 'busy':
         return False
     try:
         with LOCK_FILE.open('rb', buffering=0) as handle:
@@ -67,30 +120,48 @@ def gpu_lock_held_by_current_process():
         return False
 
 
+_delegated = local()
+
+
+@contextmanager
+def gpu_submission_fence():
+    """Keep a delegated operation's GPU admission alive if its parent exits."""
+    depth = getattr(_delegated, 'depth', 0)
+    if depth:
+        _delegated.depth = depth + 1
+        try:
+            yield
+        finally:
+            _delegated.depth -= 1
+        return
+    with _exclusive_lock(_submission_lock_path()):
+        if not _session_lease_matches():
+            raise GpuBusy('父级 GPU 租约已失效，未执行生成')
+        _delegated.pid = os.getpid()
+        _delegated.depth = 1
+        try:
+            yield
+        finally:
+            _delegated.depth = 0
+            _delegated.pid = None
+
+
 @contextmanager
 def gpu_session():
     """Kernel lock released even on process exit. Never delete/replace its backing file."""
+    if getattr(_delegated, 'depth', 0):
+        raise GpuBusy('子 GPU 操作不能创建嵌套会话')
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with LOCK_FILE.open('a+b') as handle:
-        handle.seek(0)
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                raise GpuBusy('GPU 由另一操作占用，未执行切换') from exc
-            raise
-        # Inherited by child runners. Byte 0 remains held by this handle;
-        # children must match the live lease rather than just find a busy lock.
-        lease = secrets.token_hex(16)
-        handle.seek(1)
-        handle.truncate(1)
-        handle.write(lease.encode('ascii'))
-        handle.flush()
+    with ExitStack() as session:
+        # Serialize ownership changes with child admission. Publish the new
+        # lease before any child can test it against the newly held lock.
+        with _exclusive_lock(_submission_lock_path()):
+            handle = session.enter_context(_exclusive_lock(LOCK_FILE))
+            lease = secrets.token_hex(16)
+            handle.seek(1)
+            handle.truncate(1)
+            handle.write(lease.encode('ascii'))
+            handle.flush()
         previous = os.environ.get('LOCAL_VIDEO_GPU_LEASE')
         os.environ['LOCAL_VIDEO_GPU_LEASE'] = lease
         try:

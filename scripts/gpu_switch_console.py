@@ -24,9 +24,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from gpu_coordination import (
-    COMFY_URL, OLLAMA_URL, GpuBusy, comfy_snapshot, comfy_state, gpu_free_mib,
+    COMFY_URL, OLLAMA_URL, GpuBusy, comfy_snapshot, comfy_state,
     gpu_lock_status, gpu_session, other_comfy_processes_present,
-    require_exclusive_gpu, start_comfy_exclusive, stop_comfy_if_idle,
+    start_comfy_exclusive, stop_comfy_if_idle,
 )
 from gpu_handoff import read_status, tracked_handoff
 from vram_scheduler import (
@@ -154,6 +154,11 @@ def empty_status():
 
 def guard_alert(st):
     """根据观察生成提示；从不获取 GPU 锁或修改服务、模型。"""
+    if st['ollama_models'] is None and st['ollama'] is not False:
+        text = '无法确认 Ollama 模型驻留状态（/api/ps 不可用或返回异常）。'
+        if st['comfyui'] is not False:
+            text += ' 无法排除与 ComfyUI 的显存占用冲突。'
+        return {'code': 'ollama_models_unknown', 'level': 'warning', 'message': text}
     if not st['ollama_models'] or st['comfyui'] is False:
         return None
     if st['comfyui'] is None:
@@ -252,7 +257,14 @@ def _poll_loop():
 
 
 ACTIVE_PHASES = ('releasing', 'starting', 'preparing', 'generating', 'terminal', 'between_stages', 'recalling')
-HANDOFF_FIELDS = ('phase', 'target', 'failure', 'outcome', 'updated_at', 'source')
+HANDOFF_FIELDS = ('phase', 'target', 'failure', 'outcome', 'updated_at', 'source',
+                  'age_seconds', 'stale', 'prompt_id')
+
+
+def reconciliation_hint(handoff):
+    prompt_id = handoff.get('prompt_id')
+    arg = f' --prompt-id {prompt_id}' if prompt_id else ''
+    return f'请先运行 vram_scheduler.py reconcile{arg} 核对上次提交，再切换。'
 
 
 def handoff_state(phase, lock):
@@ -264,6 +276,31 @@ def handoff_state(phase, lock):
     if phase in ('idle', 'finished'):
         return {'busy': 'active', 'free': 'idle'}.get(lock, 'unknown')
     return 'unknown'
+
+
+def submission_unresolved(handoff):
+    return handoff.get('phase') == 'generating' or handoff.get('outcome') == 'submission_unknown'
+
+
+def switch_block_reason(st):
+    """UI advisory only; POST always uses a fresh admission check under the lock."""
+    if st['switching']:
+        return 'switching'
+    if st['gpu_lock'] != 'free':
+        return 'gpu_busy' if st['gpu_lock'] == 'busy' else 'gpu_lock_unknown'
+    if st['handoff']['phase'] == 'unknown':
+        return 'handoff_unknown'
+    if submission_unresolved(st['handoff']):
+        return 'submission_unknown'
+    if st['stale']:
+        return 'status_stale'
+    if st['comfy_state'] == 'busy':
+        return 'comfy_busy'
+    if st['comfy_state'] not in ('idle', 'offline'):
+        return 'comfy_unknown'
+    if st['ollama'] is not False and st['ollama_models'] is None:
+        return 'ollama_models_unknown'
+    return None
 
 
 def status_json():
@@ -280,11 +317,14 @@ def status_json():
     if shared.get('phase') in ACTIVE_PHASES and lock == 'free':
         # The handoff may have completed while the lock was being observed.
         latest = read_status()
-        if latest != shared and latest.get('phase') in ACTIVE_PHASES:
+        if latest.get('phase') in ACTIVE_PHASES:
             lock = gpu_lock_status()
         shared = latest
     handoff = {field: shared.get(field) for field in HANDOFF_FIELDS}
     st.update(handoff=handoff, gpu_lock=lock, handoff_state=handoff_state(handoff['phase'], lock))
+    st['switch_block_reason'] = switch_block_reason(st)
+    if submission_unresolved(handoff):
+        st['switch_recovery_hint'] = reconciliation_hint(handoff)
     return st
 
 
@@ -312,36 +352,11 @@ def switch_to_qwen(handoff):
         raise SwitchError('comfy_not_offline', '未确认 ComfyUI 停止和显存释放；未回召。', 409)
     if comfy_state() != 'offline' or other_comfy_processes_present() is not False:
         raise SwitchError('comfy_not_offline', '未确认 ComfyUI 进程已退出；未回召。', 409)
-    try:
-        loaded = ollama_loaded_models()
-    except SchedulerError as exc:
-        raise SwitchError('ollama_unknown', '无法确认 Ollama 模型状态；未回召。') from exc
-    if loaded is None:
-        loaded = []  # Explicit local refusal. do_recall checks the port and processes.
-    elif not isinstance(loaded, list):
-        raise SwitchError('ollama_unknown', '无法确认 Ollama 模型状态；未回召。')
-    target = model_name(OLLAMA_MODEL)
-    if loaded and (len(loaded) != 1 or model_name(loaded[0]) != target):
-        raise SwitchError('ollama_other_model', 'Ollama 驻留列表不是唯一配置模型；拒绝继续。')
-    if loaded:
-        free = gpu_free_mib()
-        if free is None or free < 3000:
-            raise SwitchError('qwen_vram_unknown', f'Qwen4 已驻留但显存状态异常 ({free} MiB)；保持当前状态。', 409)
-        slog(f'切到 Qwen：Qwen4 已驻留且 ComfyUI 离线，空余显存 {free} MiB')
-        return
-    if not require_exclusive_gpu():
-        raise SwitchError('gpu_not_clear', '物理显存空闲不足/状态未知；未加载 Qwen。', 409)
-    slog('切到 Qwen：确认 ComfyUI 进程已退出、显存已释放')
+    slog('切到 Qwen：确认 ComfyUI 进程已退出，开始验证模型驻留并续租')
     handoff.set('recalling')
-    if not do_recall(keep='2h', on_error=slerr):
-        raise SwitchError('ollama_load_failed', 'Qwen4 回召失败。')
-    loaded = ollama_loaded_models()
-    if not isinstance(loaded, list):
-        raise SwitchError('ollama_unknown', '回召后无法确认 Ollama 模型状态。')
-    if not loaded:
-        raise SwitchError('ollama_load_failed', '回召后未检测到 Qwen4 驻留。')
-    if len(loaded) != 1 or model_name(loaded[0]) != target:
-        raise SwitchError('ollama_other_model', '回召后 Ollama 驻留列表不是唯一配置模型；拒绝继续。')
+    details = []
+    if not do_recall(keep='2h', on_error=details.append):
+        raise SwitchError('ollama_load_failed', details[-1] if details else 'Qwen4 回召失败。')
     slog('切到 Qwen：已确认模型状态且 ComfyUI 离线')
 
 
@@ -358,8 +373,10 @@ def switch_to_comfyui(handoff):
         raise SwitchError('comfy_not_offline', '未确认 ComfyUI 已停止；未启动新实例。', 409)
     slog('切到 ComfyUI：释放并停止 Ollama 服务')
     handoff.allow_recovery()
-    if not do_release():
-        raise SwitchError('ollama_release_failed', '未确认 Ollama 服务和进程已退出；未启动 ComfyUI。')
+    details = []
+    if not do_release(on_error=details.append):
+        detail = details[-1] if details else '未确认 Ollama 服务和进程已退出。'
+        raise SwitchError('ollama_release_failed', f'{detail} 未启动 ComfyUI。')
     handoff.set('starting')
     if not start_comfy_exclusive(issue_ticket=False):
         raise SwitchError('comfy_start_failed', '未确认 ComfyUI 独占就绪；请检查服务及显存状态。')
@@ -473,7 +490,9 @@ const HANDOFF_TARGETS = {qwen: 'Qwen4', comfyui: 'ComfyUI 服务', h3: 'MiniMax 
 const HANDOFF_OUTCOMES = {
   qwen4_restored: '已恢复 Qwen4', unsafe_state_for_recovery: '当前条件不允许安全恢复',
   recall_failed: 'Qwen4 恢复失败', recovery_not_permitted: '本次事务未执行自动恢复',
-  submission_unknown: '提交结果待核对', recovery_error: '恢复检查失败'
+  submission_unknown: '提交结果待核对', recovery_error: '恢复检查失败',
+  history_success: '已核对：ComfyUI 任务成功', history_error: '已核对：ComfyUI 任务失败',
+  comfy_stopped_outcome_unknown: '已核对：ComfyUI 已退出，旧任务结果未知'
 };
 const LOCK_LABELS = {busy: '占用中', free: '空闲', unknown: '未知'};
 
@@ -490,6 +509,7 @@ function showHandoff(s) {
   }[state] || '无法确认';
   const details = [label];
   if (t.phase === 'finished' && state === 'idle') details.push('上次已完成');
+  if (t.stale === true) details.push('记录未近期更新（活动状态以 GPU 锁为准）');
   if (Object.hasOwn(HANDOFF_PHASES, t.phase)) details.push(HANDOFF_PHASES[t.phase]);
   if (t.target) details.push(Object.hasOwn(HANDOFF_TARGETS, t.target) ? HANDOFF_TARGETS[t.target] : t.target);
   if (t.source) details.push(t.source === 'console' ? '手动切换' : t.source);
@@ -503,6 +523,13 @@ function showHandoff(s) {
   $('handoff').className = 'v ' + (state === 'failed' ? 'bad' : state === 'idle' ? 'ok' : 'warn');
 
 }
+
+const SWITCH_BLOCK_LABELS = {
+  switching: '切换正在进行。', gpu_busy: 'GPU 锁被占用。', gpu_lock_unknown: '无法确认 GPU 锁状态。',
+  handoff_unknown: '无法读取 GPU 事务记录。', submission_unknown: '提交结果未确认。',
+  status_stale: '状态探测未刷新，暂不能切换。', comfy_busy: 'ComfyUI 有运行或排队任务。',
+  comfy_unknown: '无法确认 ComfyUI 队列状态。', ollama_models_unknown: '无法确认 Ollama 模型驻留。'
+};
 
 function updateButtons() {
   for (const id of ['btn-qwen', 'btn-comfy']) $(id).disabled = requestPending || switchBlocked;
@@ -527,11 +554,12 @@ async function refresh() {
       ? (s.gpu_used + ' / ' + s.gpu_total + ' MiB · 空闲 ' + s.gpu_free + ' MiB') : '未知';
     $('gpubar').style.width = s.gpu_used != null ? (s.gpu_used / s.gpu_total * 100) + '%' : '0%';
     $('stale').textContent = s.stale ? '· 等待最新探测' : s.switching ? '· 正在手动切换' : '';
-    const pending = s.handoff?.outcome === 'submission_unknown' || s.handoff?.phase === 'generating';
-    const unresolved = pending && s.comfy_state !== 'offline';
-    $('guard').textContent = unresolved ? '提交结果未确认；空闲队列不代表请求未提交，暂不能切换。'
-      : s.guard ? s.guard.message : '';
-    switchBlocked = !!s.switching || s.gpu_lock !== 'free' || unresolved || s.handoff?.phase === 'unknown';
+    const reason = s.switch_block_reason;
+    const blockLabel = reason === 'submission_unknown' ? (s.switch_recovery_hint || SWITCH_BLOCK_LABELS.submission_unknown)
+      : Object.hasOwn(SWITCH_BLOCK_LABELS, reason) ? SWITCH_BLOCK_LABELS[reason] : '';
+    const warning = s.guard && s.guard.code !== reason ? s.guard.message : '';
+    $('guard').textContent = [blockLabel, warning].filter(Boolean).join(' ');
+    switchBlocked = reason !== null; // Missing or unrecognized decision also disables switching.
     updateButtons();
   } catch (e) {
     if (id !== statusRequest) return;
@@ -571,6 +599,8 @@ async function doSwitch(target, label) {
     $('msg').textContent = '❌ 请求失败，切换结果未知: ' + e.message;
   } finally {
     requestPending = false;
+    switchBlocked = true; // Do not re-enable on the pre-switch snapshot.
+    ++statusRequest;
     updateButtons();
     refresh();
     refreshLog();
@@ -632,8 +662,18 @@ class Handler(BaseHTTPRequestHandler):
                             switch_to_qwen(handoff)
                         else:
                             switch_to_comfyui(handoff)
-            except GpuBusy:
-                error = SwitchError('gpu_busy', 'GPU 正由其他协作任务使用；请稍后再试。', 409)
+            except GpuBusy as exc:
+                if not entered:
+                    error = SwitchError('gpu_busy', 'GPU 正由其他协作任务使用；请稍后再试。', 409)
+                else:
+                    record = read_status()
+                    detail = str(exc) or 'GPU 安全条件未满足。'
+                    if record.get('phase') == 'unknown':
+                        error = SwitchError('handoff_unknown', detail, 503)
+                    elif submission_unresolved(record):
+                        error = SwitchError('submission_unknown', reconciliation_hint(record), 409)
+                    else:
+                        error = SwitchError('gpu_guard_refused', detail, 409)
             except SwitchError as e:
                 error = e
             except OSError as e:
