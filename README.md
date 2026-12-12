@@ -60,6 +60,12 @@ python "$dst\scripts\vram_scheduler.py" status
 
 QPose 自动开页仅需 DSH 插件和 QPose 本地服务。ComfyUI 的手动 Queue/Run 需要互斥补丁、Queue 扩展和更新后的调度与控制台脚本。
 
+### 安装 DSH 的 Qwen4 请求恢复插件
+
+在 DSH 的 **Plugins → Add plugin** 中添加并启用 checkout 内的 `integrations/dsh-local-video-gpu-recovery`。插件适用于 `qwen-local` 的连接错误和超时。它通过 GPU 控制台确认受管交接正在进行，最多等待 30 分钟。控制台确认交接成功、ComfyUI 离线、GPU 锁已释放，且 Ollama 确认目标模型已加载到显存后，插件在仍打开的同一步重试一次模型请求。默认目标是 `qwen4-uncensored:latest`。如果调度器使用 `OLLAMA_MODEL` 覆盖了默认模型，请在 DSH 进程环境中使用相同的设置。
+
+对已支持 `wait_timed_out` 的本地 OpenMontage 部署，`submit --wait` 或 `wait` 以退出码 `2` 返回时，保留输出中的 job ID，用 `om wait <project> <job-id> --timeout <seconds>` 继续查询原任务。生成任务状态以原 job 为准。DSH 插件仅重试模型请求，任务提交由 OpenMontage 管理。
+
 ### 本地工作台
 
 技能启动时先检查已配置的工作台并复用就绪实例。Backlot 和 QPose 来自单独部署，按本机实际位置配置其工作目录和 Python 解释器。

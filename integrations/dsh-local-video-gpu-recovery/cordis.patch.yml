@@ -1,0 +1,4 @@
+- insert:
+    - id: local-video-gpu-recovery
+      name: '@local/dsh-local-video-gpu-recovery'
+      config: {}
