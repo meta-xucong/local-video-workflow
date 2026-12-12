@@ -1,6 +1,6 @@
 ---
 name: local-video-workflow
-description: 通过本地 ComfyUI 生成 MiniMax H3 视频与 Qwen-Image 2.1 图片，支持文生视频、首尾帧、关键帧、参考图与混合双通道模式，含显存调度和 GPU 切换控制台。用户要求本地生成/重生成视频或图片、跑 H3 或 Qwen-Image 工作流、指定首尾帧或参考图时使用。
+description: 通过本地 ComfyUI 生成 MiniMax H3 视频与 Qwen-Image 2.1 图片，支持文生视频、首尾帧、关键帧、参考图与混合双通道模式。启动 GPU 控制台、OpenMontage Backlot 和 QPose 姿势参考台。用户要求本地生成或重生成视频或图片、逐镜头制作、指定首尾帧或参考图、续跑 OpenMontage 项目时使用。
 ---
 
 # 本地视频工作流 — MiniMax H3 + Qwen-Image
@@ -8,9 +8,10 @@ description: 通过本地 ComfyUI 生成 MiniMax H3 视频与 Qwen-Image 2.1 图
 通过本地 ComfyUI 生成 MiniMax H3 视频。支持文生视频、首尾帧、关键帧、参考图模式。
 同一套机制也覆盖 Qwen-Image 2.1 图片生成（共用同一 ComfyUI 实例）。
 
-**2.0 核心升级**：
-1. VRAM 显存调度器自动接管 Ollama ↔ ComfyUI 切换，不再需要用户手动操作 8199 控制台或 DSH 模型选择器。
-2. 技能执行**第一步**就把 8199 控制台开在 DSH 右侧浏览器里——用户全程可看状态，意外时一键手动恢复。
+**2.0 核心升级**
+
+1. 显存调度器自动切换 Ollama 和 ComfyUI，完成生成并回召 Qwen4。
+2. 技能执行的第一步是检查三个本地工作台。GPU 控制台显示调度状态，也支持手动预热模型后在 ComfyUI 中排队。
 
 ---
 
@@ -26,7 +27,7 @@ RTX 5090 32GB 显存，两个模型不能同时驻留：
 
 **调度器做的事**：拿到跨进程 GPU 锁 → 确认 ComfyUI 空闲或离线 → 验证 Ollama 卸载 → 启动/确认 ComfyUI → 提交并等待本次任务终态 → 确认队列空闲、停止受管 ComfyUI → 验证 Qwen4 回召。
 
-**守卫只读**：8199 轮询只报告潜在共存或未知，不停进程、不启动服务、不回召模型。技能与控制台的显式切换共享同一把锁；忙、未知或无法验证时，不抢占。不要在生成期间直接启动服务、从原生 ComfyUI 页面插队或向 Ollama 发送新推理；这些入口不受共享锁约束。
+8199 状态轮询只读。自动生成、控制台显式切换和装有扩展的 ComfyUI Queue/Run 共用同一把 GPU 锁。忙、未知或无法验证时拒绝操作。生成期间避免直接启动服务、绕过扩展提交工作流或向 Ollama 发送新推理。
 
 ---
 
@@ -35,7 +36,7 @@ RTX 5090 32GB 显存，两个模型不能同时驻留：
 ```
 ┌─────────────────────────────────────────────────────┐
 │  DSH (调度者)                                       │
-│  ⓪ 第一步: 打开 8199 控制台 (右侧浏览器, 状态可见)  │
+│  ⓪ 第一步: 检查 GPU 控制台、Backlot 和 QPose         │
 │  ① 设计阶段: qwen4 在显存中, 讨论/定稿 prompt       │
 │  ② 写 pending JSON + .cmd                          │
 │  ③ 执行 .cmd → vram_scheduler.py run               │
@@ -48,8 +49,8 @@ RTX 5090 32GB 显存，两个模型不能同时驻留：
         │ 意外/降级时
         ▼
 ┌─────────────────────────────────────────────────────┐
-│  8199 GPU 控制台 (手动恢复备选)                     │
-│  切到 Qwen4 / ComfyUI (H3) / Qwen-Image 2.1         │
+│  8199 GPU 控制台 (手动预热与恢复)                   │
+│  切到 Qwen4 / MiniMax H3 / Qwen-Image 2.1           │
 │  状态: 模式/服务/显存/队列/切换日志                 │
 └─────────────────────────────────────────────────────┘
 ```
@@ -87,25 +88,22 @@ local-video-workflow/
 
 ### 前置条件
 
-- ComfyUI 运行在 8188（计划任务 `ComfyUI_H3`）
-- Ollama 运行在 11434（用户手动拉起，无开机自启）
-- 已加载 `env.ps1`：`. .\env.ps1`
+- 使用 8188 上的受管 ComfyUI（计划任务 `ComfyUI_H3`）和 11434 上的 Ollama，按 [部署说明](README.md#安装) 应用互斥补丁并关闭 Ollama 托盘自启。
+- 在技能目录加载环境变量 `. .\env.ps1`。手动 Queue 和 QPose 自动开页需要各自的扩展，安装步骤见 [部署说明](README.md#安装)。
 
 ### 完整流程
 
-#### 阶段 ⓪ 打开控制台（技能执行的第一步，必做）
+#### 阶段 ⓪ 启动工作台（技能执行的第一步）
 
-技能一开始执行，**第一件事**就是把 8199 控制台开在 DSH 右侧浏览器面板里，让用户全程看到当前状态（模式 / 显存 / 队列 / 切换日志），意外时一键手动恢复。
+设计或切换模型前，用 5 秒超时检查以下本地服务。复用已就绪的实例。连接被拒时，启动已配置的服务后复查。保留受管后台任务的 job ID。机器路径以 [部署说明](README.md#本地工作台) 中的本机安装为准。
 
-**Agent 操作**（按顺序尝试）：
+- **GPU 控制台**检查 `http://127.0.0.1:8199/api/status`。连接被拒时运行 `schtasks /Run /TN "GPU_Console"`。
+- **OpenMontage Backlot** 检查 `http://127.0.0.1:4750/api/health`。如果 OpenMontage 已部署且连接被拒，以其目录为工作目录启动受管后台任务 `.\.venv\Scripts\python.exe -m backlot serve --port 4750`。
+- **QPose 姿势参考台**检查 `http://127.0.0.1:8787/reference_library/web/` 返回 HTTP 200 且同目录 `app.js` 可读取。如果 QPose 已部署且连接被拒，以其目录为工作目录启动受管后台任务 `python -u .\qpose.py serve --bind 127.0.0.1 --port 8787`，使用 QPose 配置的 Python 解释器。此命令仅启动本地参考网页。
 
-1. **发聊天链接**（首选）：在回复中贴出
-   `[GPU 切换控制台](http://127.0.0.1:8199)`
-   当 DSH 链接偏好为 **In-App Sidebar** 时，用户点击即在右侧浏览器面板打开（右侧栏 Browser 标签页）。
-2. **用户手动打开**（兜底）：右侧栏 Browser 标签 → 地址栏输入 `http://127.0.0.1:8199`；或按 `Ctrl+T` 新建 Browser 页。
-3. **确认控制台进程活着**：`curl.exe -s --max-time 5 http://127.0.0.1:8199/api/status`。无响应 → 运行 `scripts\gpu_console_launch.bat`（经计划任务 `GPU_Console` 拉起，脱离 DSH Job Object）。
+在启动进度中提供 [GPU 切换控制台](http://127.0.0.1:8199/)、[OpenMontage Backlot](http://127.0.0.1:4750/) 和 [QPose 姿势参考台](http://127.0.0.1:8787/reference_library/web/#pose) 链接，方便用户在 DSH 右侧 Browser 打开。DSH 链接偏好设为 **In-App Sidebar** 时可直接点击，也可在 Browser 地址栏粘贴。安装并启用 QPose 扩展后，显式调用本技能会触发扩展等待服务可访问并打开姿势页。扩展超时后可在服务就绪时点击「重试」或使用链接。报告任何未就绪的服务，并通过调度器确认 GPU 生成是否可继续。
 
-> 右侧浏览器面板没有 agent 工具（"Browser tabs register no tool"），只能靠聊天链接 / 用户操作 / 客户端插件打开。控制台页面本身 3 秒自动刷新，无需用户操作。
+继续已有 OpenMontage 项目时，优先打开用户指定的项目、剧本、分镜或素材。也可从现有计划或 Backlot 的项目列表定位。保留项目的当前状态。没有明确目标项目时，再确认项目目标、时长或平台。
 
 #### 阶段 ① 设计（qwen4 在显存中）
 
@@ -190,21 +188,22 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --ste
 - H3 和 Qwen-Image 采用同一严格调度事务；不支持 `--no-scheduler`。提交前故障在条件可验证时回召 Qwen4；提交结果未知时保留 ComfyUI 现场。
 - 默认模型 `qwen_image_2.1_int8_convrot.safetensors` + `qwen3vl_8b_int8_convrot` CLIP + `qwen_image_2.1_vae_bf16` VAE
 - 输出在 `output/QwenImg_*.png`，路径由脚本打印
-- 8199 控制台的「仅启动 ComfyUI 服务」不会加载任何模型；调度脚本提交工作流时才加载 H3 或 Qwen-Image。
 
 ---
 
-## 8199 GPU 控制台（手动恢复备选）
+## 8199 GPU 控制台（手动切换和恢复）
 
-调度器负责自动切换；控制台是**意外后的手动恢复**入口 + 状态可视化。技能第一步就打开它（见阶段 ⓪）。
+通过控制台查看 GPU、服务和队列状态，手动预热 H3 或 Qwen-Image，或切回 Qwen4。常规自动生成仍用调度器。
 
 ### 切换目标
 
 | 按钮 | POST 路由 | 物理动作 | 用途 |
 |---|---|---|---|
-| 切到 Qwen4 | `/api/switch/qwen` | 停 ComfyUI → 起 Ollama → 预热加载 qwen4 (keep_alive 2h) | 设计/对话 |
-| 仅启动 ComfyUI 服务 | `/api/switch/comfyui` | 验证 Ollama 模型卸载和服务退出 → 启动独占 ComfyUI；不签发提交 ticket、不加载 H3 或 Qwen-Image | 手动预启动 |
-| 无独立按钮 | `/api/switch/qwenimage` | 与 `/api/switch/comfyui` 相同，仅为旧客户端兼容 | 手动预启动 |
+| 切到 Qwen4 | `/api/switch/qwen` | 停止受管 ComfyUI，启动 Ollama 并预热 Qwen4 | 设计与对话 |
+| 切到 MiniMax H3 | `/api/switch/comfyui` | 确认 Ollama 卸载并退出后启动受管 ComfyUI，预热 H3 | 手动视频生成 |
+| 切到 Qwen-Image 2.1 | `/api/switch/qwenimage` | 确认 Ollama 卸载并退出后启动受管 ComfyUI，预热 Qwen-Image 2.1 | 手动图片生成 |
+
+控制台仅完成模型预热。预热成功后，在当前受管 ComfyUI 实例手动打开对应工作流，再用原有 **Queue/Run** 按钮提交。扩展在 GPU 锁保护下提交任务。[受管 ComfyUI](http://127.0.0.1:8188/)
 
 ### API 路由
 
@@ -213,12 +212,14 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --ste
 | `GET /` | 控制台页面（深色主题，3s 自动刷新） |
 | `GET /api/status` | 只读状态：模式、服务健康、显存、队列、GPU 锁、事务记录及切换禁用原因 `switch_block_reason`。顶层 `stale` 指探测快照；`handoff.stale` / `handoff.age_seconds` 指事务记录，是否正在执行仍以 GPU 锁为准。 |
 | `GET /api/switch/log` | 切换日志（最近 20 条，含时间戳与错误级别） |
-| `POST /api/switch/{qwen,comfyui,qwenimage}` | 同步切换（409 = 锁被占用或队列繁忙；队列未知时拒绝） |
+| `POST /api/switch/comfyui` | 切换到 MiniMax H3（409 = 锁被占用或队列繁忙；队列未知时拒绝） |
+| `POST /api/switch/qwenimage` | 切换到 Qwen-Image 2.1（同上） |
+| `POST /api/switch/qwen` | 切换到 Qwen4（同上） |
 
 ### 手动恢复流程（意外时）
 
 1. 看右侧浏览器控制台状态：`mode`、`qwen_loaded`、`comfyui`、`gpu_used`、切换日志。
-2. 该在 Qwen 却显示 ComfyUI → 点「切到 Qwen4」。只想预启动服务 → 点「仅启动 ComfyUI 服务」；实际生成走调度脚本。事务显示提交结果未知时，先运行 `python scripts\vram_scheduler.py reconcile`，核对成功后再切换。
+2. 事务显示提交结果未知时，先运行 `python scripts\vram_scheduler.py reconcile`，核对成功后再切换。需要恢复设计时点「切到 Qwen4」。
 3. 切换期间按钮禁用、显示进度；完成后状态行恢复。
 4. 控制台本身挂了 → `scripts\gpu_console_launch.bat`（或 `schtasks /Run /TN "GPU_Console"`）。
 5. 切换日志里有 `error` 行 → 对照 `references\troubleshooting.md`。
@@ -273,31 +274,22 @@ python scripts\qwen_img_run.py --prompt "描述" --width 1344 --height 768 --ste
 | DSH 模型选择器 | 用户手动切 qwen-local ↔ AISelf | 不需要切（DSH 始终用 qwen4） |
 | 用户交互 | 切完说"继续" | 执行 .cmd 即可 |
 | 最终状态 | 用户手动切回 Qwen | 自动回召 qwen4 |
-| 控制台角色 | 唯一切换入口 | 第一步开在右侧浏览器：状态可视化 + 手动恢复备选 |
-| 控制台模式 | Qwen / ComfyUI 两种 | 新增 Qwen-Image 2.1 切换目标 + 切换日志 + 队列显示 |
+| 控制台角色 | 唯一切换入口 | 查看状态、手动预热模型和恢复 |
+| 控制台模式 | Qwen / ComfyUI 两种 | Qwen4、MiniMax H3、Qwen-Image 2.1，加上切换日志与队列状态 |
 
 ---
 
 ## 部署
 
-```powershell
-# 1. 复制技能目录
-Copy-Item -Recurse local-video-workflow "$env:USERPROFILE\.dsh\skills\local-video-workflow"
-
-# 2. 加载环境变量
-. "$env:USERPROFILE\.dsh\skills\local-video-workflow\env.ps1"
-
-# 3. 验证
-python "$env:USERPROFILE\.dsh\skills\local-video-workflow\scripts\vram_scheduler.py" status
-```
+按 [安装步骤](README.md#安装) 部署技能运行文件和受管 ComfyUI，再安装 QPose 与 Queue 扩展。完成后运行 `python scripts\vram_scheduler.py status` 检查调度器状态。
 
 ---
 
 ## 注意事项
 
 - **DSH 沙箱进程可见性**：DSH 回合内 `tasklist` 只列本回合进程树，查不到外部服务。用端口/HTTP 检查（`netstat -ano`、`/api/version`、`/api/status`）
-- **gpu_console_launch.bat**：ASCII-only（CP936 代码页），用 `schtasks /Run /TN "GPU_Console"` 启动（脱离 DSH Job Object）；`gpu_console_launch.bat browser` 额外走 `rundll32 url.dll` 触发默认浏览器处理器（In-App Sidebar 偏好时落到右侧面板），系统浏览器兜底
+- **gpu_console_launch.bat**：ASCII-only（CP936 代码页）；用 `schtasks /Run /TN "GPU_Console"` 脱离 DSH Job Object 启动控制台
 - **控制台升级同步**：同时部署全部协调/调度脚本，确认无任务后重启 `GPU_Console`；不要单独替换控制台脚本。
-- **右侧浏览器无 agent 工具**：打开靠聊天链接（In-App Sidebar 偏好）或用户 Ctrl+T / 地址栏；agent 无法程序化打开标签页
+- **DSH 右侧 Browser** 支持聊天链接（In-App Sidebar 偏好）和地址栏导航。QPose 扩展负责显式调用技能后的姿势页导航。
 - **两套 ComfyUI 安装**共享 `ComfyUI-Shared\models\`，同时运行会双重加载模型——建议只开一个实例
 - **Ollama keep_alive**：`ollama stop` 卸载后服务仍在，下个请求自动重新加载。本技能发送卸载请求后通过 `/api/ps` 验证，无需关闭服务

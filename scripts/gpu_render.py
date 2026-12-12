@@ -7,14 +7,14 @@ from vram_scheduler import (SchedulerError, _recall_keep, do_recall, do_release,
                             _ollama_process_present)
 
 
-def check_submit():
+def check_submit(*, minimum_free_mib=27_000):
     """Recheck after conversion/uploads, immediately before POST /prompt."""
     from comfy_interlock import managed_listener
     from vram_scheduler import _ollama_port_free, ollama_loaded_models
     if (not gpu_lock_held_by_current_process()
             or require_comfy_safe() != 'idle' or not managed_listener()
             or _ollama_process_present() is not False or _ollama_port_free()
-            or ollama_loaded_models() is not None or not require_exclusive_gpu()):
+            or ollama_loaded_models() is not None or not require_exclusive_gpu(minimum_free_mib)):
         raise GpuBusy('提交前互斥条件未满足，未提交生成')
 
 

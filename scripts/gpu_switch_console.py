@@ -4,16 +4,17 @@ GPU 模式切换控制台 (localhost:8199)。后台仅观察和告警，不操�
 
 手动切换与调度器共用 GPU 锁；ComfyUI 队列繁忙或状态未知时拒绝切换。
   Qwen 模式          = 验证 ComfyUI 已停止 -> 手动加载 Ollama 模型 (keep_alive 2h)
-  启动 ComfyUI 服务   = 停止 Ollama -> 启动独占的 ComfyUI 服务
-H3 和 Qwen-Image 模型由受调度器保护的工作流加载。
+  H3 / Qwen-Image    = 停止 Ollama -> 启动独占 ComfyUI -> 运行对应模型工作流
+  手动排队            = 验证已切换实例 -> 提交并跟踪至终态
 
 路由:
   GET  /                    控制台页面
   GET  /api/status          JSON: 模式/服务健康/显存/队列/GPU 锁/共享事务
   GET  /api/switch/log      JSON: 切换日志 (最近 20 条)
   POST /api/switch/qwen     切到 Qwen 模式 (同步, 约 40-60s)
-  POST /api/switch/comfyui  启动 ComfyUI 服务 (同步, 约 30-60s)
-  POST /api/switch/qwenimage 启动 ComfyUI 服务的兼容路由
+  POST /api/switch/comfyui  切到 MiniMax H3 并实际预热 (同步)
+  POST /api/switch/qwenimage 切到 Qwen-Image 2.1 并实际预热 (同步)
+  POST /api/manual/prompt    手动排队并跟踪终态
 """
 import collections
 import json
@@ -22,6 +23,8 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from gpu_coordination import (
     COMFY_URL, OLLAMA_URL, GpuBusy, comfy_snapshot, comfy_state,
@@ -30,10 +33,16 @@ from gpu_coordination import (
 )
 from gpu_handoff import read_status, tracked_handoff
 from vram_scheduler import (
-    OLLAMA_MODEL, SchedulerError, do_recall, do_release, ollama_loaded_models,
+    OLLAMA_MODEL, ComfyAdmissionError, SchedulerError, _submit, do_recall,
+    do_release, ollama_loaded_models, _wait_prompt,
 )
+from comfy_interlock import managed_workers
 
 PORT = 8199
+_comfy_origin = urlsplit(COMFY_URL)
+MANUAL_ORIGIN = f'{_comfy_origin.scheme}://{_comfy_origin.netloc}'
+MANUAL_MODELS = {'h3': 'MiniMax H3', 'qwenimage': 'Qwen-Image 2.1'}
+_manual_session = None
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW: 防止每次 nvidia-smi 调用弹出终端窗口
 
 _switch_lock = threading.Lock()  # 界面指示；跨进程互斥由 gpu_session 负责
@@ -347,6 +356,8 @@ def require_safe_comfy():
 
 
 def switch_to_qwen(handoff):
+    global _manual_session
+    _manual_session = None
     state = require_safe_comfy()
     if state == 'idle' and not stop_comfy_if_idle():
         raise SwitchError('comfy_not_offline', '未确认 ComfyUI 停止和显存释放；未回召。', 409)
@@ -360,8 +371,45 @@ def switch_to_qwen(handoff):
     slog('切到 Qwen：已确认模型状态且 ComfyUI 离线')
 
 
-def switch_to_comfyui(handoff):
-    """Start the exclusive ComfyUI service after full Ollama process teardown."""
+def warmup_prompt(target):
+    from h3_run import WF_PATH, get, ui_to_api
+    from qwen_img_run import WF_PATH as IMAGE_WORKFLOW
+    if target not in MANUAL_MODELS:
+        raise ValueError('未知模型目标')
+    prompt = json.loads(Path(WF_PATH if target == 'h3' else IMAGE_WORKFLOW).read_text(encoding='utf-8'))
+    info = get(COMFY_URL + '/object_info', timeout=30)
+    if target == 'h3':
+        prompt = ui_to_api(prompt, info)
+        prompt['5']['inputs'].update(prompt='A still view of a quiet lake.', width=256, height=256, length=5)
+        prompt['8']['inputs']['steps'] = 1
+        for node in prompt.values():
+            for key, value in node['inputs'].items():
+                if isinstance(value, list) and value[0] == '16':
+                    node['inputs'][key] = ['1' if value[1] == 0 else '2', 0]
+        del prompt['16']
+        prompt['15']['inputs']['filename_prefix'] = 'DSH_H3_Warmup/preview'
+    else:
+        for node_id in ('12', '4'):
+            prompt[node_id]['inputs'].update(width=128, height=128)
+        prompt['5']['inputs'].update(steps=1, cfg=1.0)
+        for node_id, text in (('6', 'A quiet lake.'), ('7', '')):
+            inputs = prompt[node_id]['inputs']
+            inputs.pop('prompt', None)
+            inputs['text'] = text
+        image = ['8', 0]
+        del prompt['9']
+    if target != 'h3':
+        preview = 'PreviewImage'
+        if preview not in info:
+            raise SwitchError('warmup_failed', 'ComfyUI 没有可验证图像解码的预览输出节点。')
+        prompt['9000'] = {'class_type': preview, 'inputs': {'images': image}}
+    return prompt
+
+
+def switch_to_comfyui(handoff, target):
+    """Start ComfyUI exclusively and execute a model-specific warmup workflow."""
+    global _manual_session
+    _manual_session = None
     state = require_safe_comfy()
     if state == 'idle':
         if not stop_comfy_if_idle():
@@ -380,7 +428,23 @@ def switch_to_comfyui(handoff):
     handoff.set('starting')
     if not start_comfy_exclusive(issue_ticket=False):
         raise SwitchError('comfy_start_failed', '未确认 ComfyUI 独占就绪；请检查服务及显存状态。')
-    slog('ComfyUI 已就绪。模型由受调度器保护的工作流加载。')
+    workers = managed_workers()
+    if not workers:
+        raise SwitchError('comfy_identity_unknown', '无法确认待预热的 ComfyUI 实例。')
+    label = MANUAL_MODELS[target]
+    slog(f'ComfyUI 已就绪，开始预热 {label}')
+    handoff.set('preparing')
+    try:
+        result = _submit(warmup_prompt(target), fresh_ticket=True, minimum_free_mib=0)
+        _wait_prompt(result['prompt_id'], timeout=900)
+        if managed_workers() != workers:
+            raise SwitchError('comfy_identity_unknown', '预热期间受管 ComfyUI 实例发生变化。')
+        _manual_session = (target, workers)
+        slog(f'{label} 预热完成，可在 ComfyUI 中手动排队')
+    except ComfyAdmissionError as exc:
+        raise SwitchError('warmup_validation', str(exc), 400) from exc
+    except SchedulerError as exc:
+        raise SwitchError('warmup_failed', str(exc)) from exc
 
 
 # ---------- 页面 ----------
@@ -426,7 +490,7 @@ PAGE = r"""<!doctype html>
 <div class="card">
   <h1>GPU 切换控制台</h1>
   <div class="sub">手动切换 · 守卫仅告警，不会自动切换 <span id="stale"></span><br>
-    手动切换可启动 ComfyUI 服务。H3 和 Qwen-Image 模型由受调度器保护的工作流加载。</div>
+    切换会真实预热 MiniMax H3 或 Qwen-Image 2.1；成功后可在 <a href="http://127.0.0.1:8188/" target="_blank" rel="noopener">ComfyUI</a> 手动 Queue。每次提交持有 GPU 锁直至终态。</div>
 
   <div class="row"><span class="k">观测状态</span><span class="v mode" id="mode">…</span></div>
   <div class="row"><span class="k">GPU 协调锁</span><span class="v" id="gpu-lock">…</span></div>
@@ -441,7 +505,8 @@ PAGE = r"""<!doctype html>
 
   <div class="btns">
     <button id="btn-qwen" class="primary" disabled>切到 Qwen4</button>
-    <button id="btn-comfy" disabled>仅启动 ComfyUI 服务</button>
+    <button id="btn-comfy" disabled>切到 MiniMax H3</button>
+    <button id="btn-img" disabled>切到 Qwen-Image 2.1</button>
   </div>
   <div id="msg" role="status"></div>
   <div id="guard" class="warn" role="status"></div>
@@ -532,7 +597,7 @@ const SWITCH_BLOCK_LABELS = {
 };
 
 function updateButtons() {
-  for (const id of ['btn-qwen', 'btn-comfy']) $(id).disabled = requestPending || switchBlocked;
+  for (const id of ['btn-qwen', 'btn-comfy', 'btn-img']) $(id).disabled = requestPending || switchBlocked;
 }
 
 async function refresh() {
@@ -608,7 +673,8 @@ async function doSwitch(target, label) {
 }
 
 $('btn-qwen').onclick  = () => doSwitch('qwen', '切到 Qwen4');
-$('btn-comfy').onclick = () => doSwitch('comfyui', '启动 ComfyUI 服务');
+$('btn-comfy').onclick = () => doSwitch('comfyui', '切到 MiniMax H3');
+$('btn-img').onclick = () => doSwitch('qwenimage', '切到 Qwen-Image 2.1');
 
 refresh(); refreshLog();
 setInterval(refresh, 3000);
@@ -624,6 +690,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(raw)))
+        if self.path == '/api/manual/prompt' and self.headers.get('Origin') == MANUAL_ORIGIN:
+            self.send_header('Access-Control-Allow-Origin', MANUAL_ORIGIN)
+            self.send_header('Vary', 'Origin')
         self.end_headers()
         self.wfile.write(raw)
 
@@ -639,15 +708,76 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, '{"error":"not found"}')
 
+    def do_OPTIONS(self):
+        if self.path != '/api/manual/prompt' or self.headers.get('Origin') != MANUAL_ORIGIN:
+            self._send(403, '{}')
+            return
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Origin', MANUAL_ORIGIN)
+        self.send_header('Access-Control-Allow-Methods', 'POST')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Vary', 'Origin')
+        self.end_headers()
+
+    def manual_prompt(self):
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            if self.headers.get('Origin') != MANUAL_ORIGIN:
+                self._send(403, '{}')
+                return
+            if self.headers.get_content_type() != 'application/json' or not 0 < size <= 16 * 1024**2:
+                raise ValueError('无效的工作流请求')
+            self.connection.settimeout(15)
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                raise ValueError('无效的工作流请求')
+            prompt = body.get('prompt')
+            if not isinstance(prompt, dict) or not prompt:
+                raise ValueError('工作流为空')
+            metadata = {key: body[key] for key in ('client_id', 'extra_data', 'partial_execution_targets', 'front', 'number') if key in body}
+        except (OSError, ValueError) as exc:
+            self._send(400, json.dumps({'error': {'message': str(exc)}, 'node_errors': {}}))
+            return
+        if not _switch_lock.acquire(blocking=False):
+            self._send(409, json.dumps({'error': {'message': 'GPU 正在执行切换或生成'}, 'node_errors': {}}))
+            return
+        accepted = False
+        try:
+            with gpu_session():
+                session = _manual_session
+                if not session or managed_workers() != session[1]:
+                    raise GpuBusy('请先在 GPU 控制台切到 H3 或 Qwen-Image 2.1')
+                with tracked_handoff(source='console-manual', target=session[0]):
+                    # The selected model may already occupy VRAM in this managed worker.
+                    result = _submit(prompt, fresh_ticket=True, metadata=metadata, minimum_free_mib=0)
+                    accepted = True
+                    try:
+                        self._send(200, json.dumps(result, ensure_ascii=False))
+                    except OSError as exc:
+                        slerr(f'手动排队响应断开: {exc}')
+                    _wait_prompt(result['prompt_id'], timeout=3600)
+        except ComfyAdmissionError as exc:
+            self._send(exc.status, json.dumps(exc.payload, ensure_ascii=False))
+        except (GpuBusy, SchedulerError, OSError, ValueError) as exc:
+            slerr(f'手动排队: {exc}')
+            if not accepted:
+                self._send(409, json.dumps({'error': {'message': str(exc)}, 'node_errors': {}}, ensure_ascii=False))
+        finally:
+            invalidate_status()
+            _switch_lock.release()
+
     def do_POST(self):
+        if self.path == '/api/manual/prompt':
+            self.manual_prompt()
+            return
         target = self.path.rsplit('/', 1)[-1]
         if self.path not in ('/api/switch/qwen', '/api/switch/comfyui',
                              '/api/switch/qwenimage'):
             self._send(404, '{"error":"not found"}')
             return
 
-        if target == 'qwenimage':
-            target = 'comfyui'  # Compatibility route, not a distinct GPU target.
+        if target == 'comfyui':
+            target = 'h3'
 
         error = None
         if not _switch_lock.acquire(blocking=False):
@@ -661,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
                         if target == 'qwen':
                             switch_to_qwen(handoff)
                         else:
-                            switch_to_comfyui(handoff)
+                            switch_to_comfyui(handoff, target)
             except GpuBusy as exc:
                 if not entered:
                     error = SwitchError('gpu_busy', 'GPU 正由其他协作任务使用；请稍后再试。', 409)

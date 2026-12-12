@@ -35,10 +35,16 @@
 根目录下的 `ComfyUI_H3` 计划任务使用当前用户的交互式登录，配置一个绝对路径的批处理启动器，任务不得自动重启。启动器在 ComfyUI 根目录运行 `".venv\Scripts\python.exe" main.py --listen 127.0.0.1 --port 8188`。Ollama 在同一用户下以 `ollama serve` 运行，关闭托盘自启。启动和切换均通过控制台或调度脚本执行。
 
 ```powershell
-# 1. 复制技能目录到 DSH skills
-$src = "C:\Users\Administrator\Documents\deepseek-harness\default-workspace\local-video-workflow"
+# 1. 在 Git checkout 根目录运行，复制技能运行文件到 DSH skills
+$src = (Get-Location).Path
 $dst = "$env:USERPROFILE\.dsh\skills\local-video-workflow"
-Copy-Item -Recurse -Force $src $dst
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+foreach ($entry in 'SKILL.md', 'README.md', 'assets', 'references', 'scripts') {
+    Copy-Item -Path (Join-Path $src $entry) -Destination $dst -Recurse -Force
+}
+if (-not (Test-Path "$dst\env.ps1")) {
+    Copy-Item -Path "$src\env.ps1" -Destination $dst
+}
 
 # 2. 加载环境变量
 . "$dst\env.ps1"
@@ -46,6 +52,25 @@ Copy-Item -Recurse -Force $src $dst
 # 3. 验证调度器
 python "$dst\scripts\vram_scheduler.py" status
 ```
+
+### 安装 QPose 自动开页和 ComfyUI Queue 扩展
+
+1. 在 DSH 的 **Plugins → Add plugin** 中选择本地目录，指定 checkout 内 `integrations/dsh-qpose-autopen` 的绝对路径并启用。保留该 checkout，DSH 从此目录加载插件。
+2. 将 checkout 内的 `integrations/comfyui/dsh_manual_gpu` 整个目录复制到受管 ComfyUI 根目录下的 `custom_nodes`，使扩展位于 `custom_nodes/dsh_manual_gpu`。更新时同步该扩展。队列空闲时通过受管流程重启 ComfyUI，再刷新 ComfyUI 页面。
+
+QPose 自动开页仅需 DSH 插件和 QPose 本地服务。ComfyUI 的手动 Queue/Run 需要互斥补丁、Queue 扩展和更新后的调度与控制台脚本。
+
+### 本地工作台
+
+技能启动时先检查已配置的工作台并复用就绪实例。Backlot 和 QPose 来自单独部署，按本机实际位置配置其工作目录和 Python 解释器。
+
+| 工作台 | 健康检查 | 本机参考路径与启动方式 |
+|---|---|---|
+| GPU 控制台 | `http://127.0.0.1:8199/api/status` | `schtasks /Run /TN "GPU_Console"` |
+| OpenMontage Backlot | `http://127.0.0.1:4750/api/health` | 在 `C:\Users\Administrator\Documents\deepseek-harness\default-workspace\OpenMontage` 运行 `.\.venv\Scripts\python.exe -m backlot serve --port 4750` |
+| QPose 姿势参考台 | `http://127.0.0.1:8787/reference_library/web/` 和同目录 `app.js` | 在 `D:\AI\qwen21-nsfw-pose-skill` 运行 `& 'C:\Program Files\Python312\python.exe' -u .\qpose.py serve --bind 127.0.0.1 --port 8787` |
+
+显式调用 `local-video-workflow` 后，已启用的插件等待 QPose 服务可访问，并在当前会话的 DSH 右侧 **Browser** 打开姿势页。等候超时时可在服务就绪后点击「重试」，或把姿势页链接粘贴到 Browser 地址栏。控制台与 Backlot 可通过技能进度里的链接打开。[QPose 姿势参考台](http://127.0.0.1:8787/reference_library/web/#pose)
 
 ## 验证清单
 
@@ -123,17 +148,21 @@ python scripts\qwen_pipeline.py --design-file .\video-design.json --confirm-imag
 | `assets\H3_with_lora_workflow.json` | H3 工作流 (不变) |
 | `references\troubleshooting.md` | 故障排查 (不变) |
 
-## 8199 控制台（2.0 升级）
+## 8199 控制台与手动 Queue
 
-技能执行**第一步**就把它开在 DSH 右侧浏览器（聊天链接 `[GPU 切换控制台](http://127.0.0.1:8199)`，In-App Sidebar 偏好下点击即开；兜底 Ctrl+T）。
+技能启动时检查控制台，可从 DSH 右侧 Browser 查看。链接偏好设为 **In-App Sidebar** 时，点击链接即在右侧打开。[GPU 切换控制台](http://127.0.0.1:8199/)
 
-自动生成与手动切换共享系统级跨进程锁。队列忙、状态未知或锁占用时不会抢占任务。此互斥面向同一用户下按约定运行的本地工具，不隔离不同用户或手工启动的其他 GPU 程序。
+自动生成、手动切换与 Queue 扩展共享系统级跨进程锁。队列忙、状态未知或锁占用时拒绝操作。此互斥覆盖同一用户下按约定运行的受管服务和本地工具。
 
-两个按钮：**切到 Qwen4** / **仅启动 ComfyUI 服务**。后者会确认 Ollama 模型卸载、服务退出，再启动独占 ComfyUI；不会签发工作流提交 ticket，也不会加载 H3 或 Qwen-Image。实际生成应由调度脚本发起。
+| 按钮 | API | 作用 |
+|---|---|---|
+| 切到 MiniMax H3 | `POST /api/switch/comfyui` | 释放 Ollama 后启动受管 ComfyUI 并预热 H3 |
+| 切到 Qwen-Image 2.1 | `POST /api/switch/qwenimage` | 释放 Ollama 后启动受管 ComfyUI 并预热 Qwen-Image 2.1 |
+| 切到 Qwen4 | `POST /api/switch/qwen` | 停止受管 ComfyUI，启动 Ollama 并预热 Qwen4 |
 
-页面分别显示探测快照和 GPU 事务记录的新鲜度；活动状态以实时 GPU 锁为准。提交前失败且具备安全条件时，自动回召 Qwen4。若 POST 已尝试但终态未知，不能以队列为空作为证据；先运行 `python scripts\vram_scheduler.py reconcile`，核对成功后再切换。
+H3 和 Qwen-Image 2.1 的切换仅完成模型预热。等控制台显示预热成功后，通过 `http://127.0.0.1:8188/` 打开当前受管 ComfyUI，手动打开对应工作流并点原有 **Queue/Run**。安装 Queue 扩展后，原按钮通过调度器提交，要求预热记录属于当前受管实例。手动生成结束后，可在控制台切回 Qwen4。[受管 ComfyUI](http://127.0.0.1:8188/)
 
-API：`GET /api/status`、`GET /api/switch/log`、`POST /api/switch/qwen`、`POST /api/switch/comfyui`。`POST /api/switch/qwenimage` 只是服务预启动的旧版兼容路由，不代表加载图片模型。
+`GET /api/status` 返回状态，`GET /api/switch/log` 返回切换日志。页面分别显示探测快照和 GPU 事务记录的新鲜度，活动状态以实时 GPU 锁为准。自动生成提交前失败且具备安全条件时会回召 Qwen4。若 POST 已尝试但终态未知，先运行 `python scripts\vram_scheduler.py reconcile`，核对成功后再切换。
 
 > `GPU_Console` 计划任务指向**安装目录**的脚本。升级后必须同步：
 > ```powershell
@@ -141,9 +170,9 @@ API：`GET /api/status`、`GET /api/switch/log`、`POST /api/switch/qwen`、`POS
 > schtasks /End /TN "GPU_Console"; schtasks /Run /TN "GPU_Console"
 > ```
 
-## 降级方案
+## 控制台恢复
 
-如果调度器出问题，8199 控制台仍然可用（右侧浏览器里直接点按钮）：
+如需恢复控制台页面，可运行以下任一命令。
 
 ```powershell
 # 启动控制台
@@ -153,4 +182,4 @@ schtasks /Run /TN "GPU_Console"
 scripts\gpu_console_launch.bat
 ```
 
-严格互斥模式不支持 `--no-scheduler` 或绕过调度器的独立 `submit`。控制台仅支持受保护的服务切换；生成使用正常 runner。长链 runner 必须同步等待其 `--hold-gpu` 子进程，不应在一个父租约内并行启动子 runner。
+严格互斥模式下，使用正常 runner 或已安装扩展的 ComfyUI Queue/Run 提交任务。长链 runner 必须同步等待其 `--hold-gpu` 子进程，不应在一个父租约内并行启动子 runner。
