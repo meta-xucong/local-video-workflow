@@ -432,9 +432,14 @@ class ManualPromptTests(unittest.TestCase):
     def test_validation_payload_is_forwarded_without_waiting(self):
         rejection = {'error': {'type': 'prompt_outputs_failed_validation', 'message': 'bad node'},
                      'node_errors': {'1': {'errors': [{'type': 'required_input_missing'}]}}}
-        self.submit.side_effect = scheduler.ComfyAdmissionError(400, rejection)
-        self.assertEqual(self.post(), (400, rejection))
+        response = HTTPError(console.COMFY_URL + '/prompt', 400, 'Bad Request', None,
+                             io.BytesIO(json.dumps(rejection).encode('utf-8')))
+        with patch.object(console, '_submit', scheduler._submit), patch('gpu_render.check_submit'), \
+                patch.object(scheduler.urllib.request, 'build_opener') as build:
+            build.return_value.open.side_effect = response
+            self.assertEqual(self.post(), (400, rejection))
         self.wait.assert_not_called()
+        self.assertFalse(self.ticket.exists())
         self.assertEqual(gpu_handoff.read_status()['outcome'], 'recovery_not_permitted')
 
     def test_changed_workers_refuse_admission_before_submission(self):
