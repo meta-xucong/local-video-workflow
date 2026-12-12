@@ -1,0 +1,9 @@
+{
+  "name": "@local/dsh-local-video-gpu-recovery",
+  "version": "1.0.1",
+  "private": true,
+  "description": "Resume a local Qwen request after a managed GPU handoff",
+  "type": "module",
+  "exports": "./index.js",
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}
