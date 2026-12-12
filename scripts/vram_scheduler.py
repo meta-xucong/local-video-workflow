@@ -16,6 +16,7 @@ import sys
 import time
 import urllib.request
 import socket
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
 from gpu_coordination import (
@@ -38,6 +39,15 @@ class SchedulerError(Exception):
     def __init__(self, message, code=1):
         super().__init__(message)
         self.code = code
+
+
+class ComfyAdmissionError(SchedulerError):
+    """A structured rejection from the guarded route before queue insertion."""
+
+    def __init__(self, status, payload):
+        super().__init__(f'ComfyUI 拒绝工作流: {payload["error"]["message"]}', code=4)
+        self.status = status
+        self.payload = payload
 
 
 def _remaining(deadline, limit):
@@ -513,35 +523,54 @@ def _read_workflow(workflow_path):
     return prompt
 
 
-def _submit(prompt):
+def _submit(prompt, *, minimum_free_mib=27_000, fresh_ticket=False, metadata=None):
     from uuid import uuid4
 
-    from gpu_coordination import TICKET_FILE, gpu_submission_fence
-    from gpu_handoff import mark_submission_started
+    from gpu_coordination import TICKET_FILE, _write_gpu_ticket, gpu_submission_fence
+    from gpu_handoff import mark_submission_started, mark_submission_terminal
     from gpu_render import check_submit
+
     prompt_id = str(uuid4())
     try:
-        ticket = TICKET_FILE.read_text(encoding='ascii').strip()
-        if not ticket:
-            raise ValueError('GPU 提交凭证为空')
-        req = urllib.request.Request(COMFY_URL + '/prompt',
-            data=json.dumps({'prompt': prompt, 'prompt_id': prompt_id}).encode('utf-8'),
-            headers={'Content-Type':'application/json','X-DSH-GPU-Ticket':ticket})
+        payload = dict(metadata or {}, prompt=prompt, prompt_id=prompt_id)
+        data = json.dumps(payload).encode('utf-8')
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    except (OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         raise SchedulerError(f'无法准备 ComfyUI 提交: {exc}') from exc
     try:
         with gpu_submission_fence():
-            check_submit()  # Revalidate admission while holding the orphan-surviving fence.
-            mark_submission_started(prompt_id)  # Retain the ID even if the POST response is lost.
-            with opener.open(req, timeout=30) as response:
-                result = json.load(response)
+            check_submit(minimum_free_mib=minimum_free_mib)
+            ticket = _write_gpu_ticket() if fresh_ticket else TICKET_FILE.read_text(encoding='ascii').strip()
+            try:
+                if not ticket:
+                    raise ValueError('GPU 提交凭证为空')
+                req = urllib.request.Request(COMFY_URL + '/prompt', data=data,
+                    headers={'Content-Type': 'application/json', 'X-DSH-GPU-Ticket': ticket})
+                mark_submission_started(prompt_id)  # Retain the ID even if the POST response is lost.
+                with opener.open(req, timeout=30) as response:
+                    result = json.load(response)
+            except HTTPError as exc:
+                with exc:
+                    if exc.code != 400:
+                        raise
+                    detail = json.load(exc)
+                error = detail.get('error') if isinstance(detail, dict) else None
+                # The guarded route emits this shape before it inserts a job.
+                if (isinstance(error, dict) and isinstance(error.get('type'), str)
+                        and isinstance(error.get('message'), str)
+                        and isinstance(detail.get('node_errors'), dict) and 'prompt_id' not in detail):
+                    mark_submission_terminal(prompt_id)
+                    raise ComfyAdmissionError(exc.code, detail) from exc
+                raise
+            finally:
+                if fresh_ticket:
+                    TICKET_FILE.unlink(missing_ok=True)
     except (OSError, HTTPException, ValueError) as exc:
         raise SchedulerError(f'ComfyUI 提交未确认: {exc}') from exc
     if not isinstance(result, dict) or result.get('prompt_id') != prompt_id or 'error' in result:
         raise SchedulerError(f'ComfyUI 未确认 prompt_id: {result!r}')
     print(f'[submit] prompt_id = {prompt_id}', flush=True)
-    return prompt_id
+    return result if fresh_ticket else prompt_id
 
 
 def _wait_prompt(prompt_id, timeout):

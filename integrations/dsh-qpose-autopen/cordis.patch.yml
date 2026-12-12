@@ -1,0 +1,4 @@
+- insert:
+    - id: qpose-reference-autopen
+      name: '@local/dsh-qpose-autopen'
+      config: {}

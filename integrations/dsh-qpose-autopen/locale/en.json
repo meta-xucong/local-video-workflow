@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Open the Qwen pose reference",
+    "description": "Open the local QPose pose reference in the DSH right Sidebar Browser when the local video workflow skill is invoked, with status and retry feedback."
+  }
+}
