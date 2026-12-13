@@ -13,6 +13,9 @@ def start_stage():
     if not gpu_lock_held_by_current_process():
         raise GpuBusy('切换阶段前必须持有 GPU 租约')
     require_reconciled_submission()
+    state = require_comfy_safe()
+    if state == 'idle' and not stop_comfy_if_idle():
+        raise SchedulerError('新 stage 前 ComfyUI idle 状态无法确认卸载')
     if require_comfy_safe() != 'offline':
         raise SchedulerError('新 stage 前 ComfyUI 未确认离线')
     tx = active_tracker()
