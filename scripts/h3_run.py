@@ -18,7 +18,7 @@ MiniMax H3 会话直控生成脚本
 退出码: 0 成功 / 2 服务无法启动（--require-ready 下表示服务未就绪）
         / 1 提交失败 / 3 服务崩溃 / 4 超时
 """
-import json, urllib.request, urllib.error, time, sys, argparse, os
+import json, urllib.request, urllib.error, time, sys, argparse, os, uuid
 from gpu_coordination import COMFY_URL as BASE, TICKET_FILE, open_api
 from gpu_coordination import gpu_submission_fence
 from gpu_handoff import mark_submission_started, mark_submission_terminal, terminal_history_result
