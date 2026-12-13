@@ -397,12 +397,21 @@ def clear_comfy_models():
 
 def stop_comfy_if_idle(timeout=60):
     """Stop managed ComfyUI and verify process teardown released model VRAM."""
+    from comfy_interlock import managed_listener
     state = comfy_state()
+    workers = other_comfy_processes_present()
     if state == 'offline':
         free = gpu_free_mib()
-        return other_comfy_processes_present() is False and free is not None and free >= 27000
+        return workers is False and free is not None and free >= 27000
     if state != 'idle':
         return False
+    # The console can retain an idle snapshot after ComfyUI has already exited.
+    # Treat that state as safely stopped only when the listener, workers, and
+    # scheduled task are all absent and physical VRAM is already free.
+    if (workers is False and not managed_listener() and _task_state() != 'Running'):
+        free = gpu_free_mib()
+        if free is not None and free >= 27000:
+            return True
     if not comfy_model_clear(timeout=timeout):
         return False
     return comfy_state() == 'offline'
