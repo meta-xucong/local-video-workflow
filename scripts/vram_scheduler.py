@@ -30,7 +30,8 @@ RECALL_KEEP = os.environ.get('VRAM_RECALL_KEEP', '30m')
 WAIT_TIMEOUT = int(os.environ.get('VRAM_WAIT_TIMEOUT', '3600'))
 POLL_INTERVAL = max(1, int(os.environ.get('VRAM_POLL_INTERVAL', '3')))
 API_TIMEOUT = 4
-RELEASE_TIMEOUT = 30
+RELEASE_TIMEOUT = 180
+RELEASE_RETRY_INTERVAL = 5
 RECALL_TIMEOUT = 120
 OLLAMA_START_TIMEOUT = 20
 
@@ -289,8 +290,19 @@ if (-not $p.WaitForExit(5000)) {{ throw 'listener exit timed out' }}'''
     return False
 
 
+def _require_release_target(loaded, target):
+    """Only an empty snapshot or exactly one target is safe to mutate."""
+    if not isinstance(loaded, list) or (loaded and (
+            len(loaded) != 1 or _model_key(loaded[0]) != target)):
+        raise SchedulerError(f'Ollama 驻留列表不是空载或唯一目标模型，拒绝卸载: {loaded!r}')
+
+
 def do_release(*, on_error=None):
-    """Unload Ollama and stop its service, verifying endpoint/process/VRAM release."""
+    """Bounded unload retries; stop service only after observed empty residency."""
+    started = time.monotonic()
+    attempts = 0
+    loaded = None
+    snapshot_current = False
     try:
         from comfy_interlock import require_managed_guard
         require_managed_guard()
@@ -298,6 +310,7 @@ def do_release(*, on_error=None):
         target = _model_key(OLLAMA_MODEL)
         deadline = time.monotonic() + RELEASE_TIMEOUT
         loaded = ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
+        snapshot_current = True
         _remaining(deadline, API_TIMEOUT)
         if loaded is None:
             if not _ollama_port_free() or _ollama_process_present() is not False:
@@ -307,9 +320,7 @@ def do_release(*, on_error=None):
                 raise SchedulerError(f'Ollama 端口拒绝连接但物理显存空余不足/未知 ({free} MiB)；拒绝启动其他模型')
             print(f'[release] 已确认 Ollama 端口拒绝连接，物理显存空余 {free} MiB')
             return True
-        others = [name for name in loaded if _model_key(name) != target]
-        if others:
-            raise SchedulerError(f'其他 Ollama 模型仍驻留，拒绝卸载或切换: {others}')
+        _require_release_target(loaded, target)
         listener = _managed_ollama_listener(deadline)
         if listener is None:
             raise SchedulerError('无法确认 Ollama 监听进程归属，拒绝卸载')
@@ -323,12 +334,19 @@ def do_release(*, on_error=None):
             return True
         if _managed_ollama_listener(deadline) != listener:
             raise SchedulerError('Ollama 监听进程已变化，拒绝卸载')
+        _remaining(deadline, API_TIMEOUT)
+        attempts += 1
+        snapshot_current = False
         _set_residence(0, deadline)
+        next_unload = time.monotonic() + RELEASE_RETRY_INTERVAL
         while True:
+            snapshot_current = False
             loaded = ollama_loaded_models(timeout=_remaining(deadline, API_TIMEOUT))
+            snapshot_current = True
             _remaining(deadline, API_TIMEOUT)
             if loaded is None:
                 raise SchedulerError('卸载后 Ollama 离线，无法验证卸载结果')
+            _require_release_target(loaded, target)
             if not loaded:
                 if not _stop_ollama_after_release(listener, deadline):
                     raise SchedulerError('Ollama 模型已卸载但服务/进程仍存活，拒绝启动 ComfyUI')
@@ -337,15 +355,29 @@ def do_release(*, on_error=None):
                     raise SchedulerError(f'Ollama 服务退出后物理显存空余不足/未知 ({free} MiB)')
                 print(f'[release] 已确认 {OLLAMA_MODEL} 卸载、Ollama 服务退出，显存空余 {free} MiB')
                 return True
-            others = [name for name in loaded if _model_key(name) != target]
-            if others:
-                raise SchedulerError(f'检测到其他 Ollama 模型仍驻留: {others}')
+            if _managed_ollama_listener(deadline) != listener:
+                raise SchedulerError('卸载轮询期间 Ollama 监听进程身份未知或已变化')
+            if time.monotonic() >= next_unload:
+                _remaining(deadline, API_TIMEOUT)
+                # A completing request can renew residency after our first unload.
+                # Reassert only a positively acknowledged, target-only operation.
+                # A timeout/unknown reply aborts; never blindly replay that mutation.
+                attempts += 1
+                snapshot_current = False
+                _set_residence(0, deadline)
+                print(f'[release] 目标仍驻留，已确认第 {attempts} 次卸载请求；'
+                      f'elapsed={time.monotonic() - started:.1f}s', file=sys.stderr)
+                next_unload = time.monotonic() + RELEASE_RETRY_INTERVAL
             _pause(deadline, 1)
     except (SchedulerError, GpuBusy, OSError, subprocess.SubprocessError, ValueError) as exc:
+        detail = (f'[release] {exc}; elapsed={time.monotonic() - started:.1f}s; '
+                  f'unload_attempts={attempts}; last_loaded={loaded!r}; '
+                  f'snapshot_current={snapshot_current}. '
+                  '请暂停其他 Qwen4 推理/压缩请求后再通过受管流程恢复；仅在确认空载后停止服务。')
         if on_error is None:
-            print(f'[release] {exc}', file=sys.stderr)
+            print(detail, file=sys.stderr)
         else:
-            on_error(f'[release] {exc}')
+            on_error(detail)
         return False
 
 
