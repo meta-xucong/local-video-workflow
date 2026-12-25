@@ -141,7 +141,8 @@ python scripts\vram_scheduler.py recall
 
 1. 查看控制台 `mode`、`qwen_loaded`、`comfyui`、`gpu_used`、队列与切换日志。
 2. 事务显示提交结果未知时，先运行 `python scripts\vram_scheduler.py reconcile` 并核对结果；不要重复提交 OpenMontage job。
-3. 控制台切换期间按钮禁用并显示进度；确认状态后再恢复工作。
+3. 入队前 HTTP 400 的 `prompt_outputs_failed_validation` 是明确拒绝，不会产生 history。受管 runner 仅在完整、限长响应符合该结构时登记终止，再按既有互斥检查恢复；超时、5xx、异常结构或超限响应仍保持未知，禁止重放提交。旧版本留下的未知记录不能因 history 为空直接清除；需要单独核验并安全停止受管空闲 ComfyUI，确认进程退出后重新对账，执行结果仍记为未知。
+4. 控制台切换期间按钮禁用并显示进度；确认状态后再恢复工作。
 4. 控制台不可用时运行 `scripts\gpu_console_launch.bat` 或 `schtasks /Run /TN "GPU_Console"`。
 5. 日志存在 `error` 行时参见 `references\troubleshooting.md`。
 

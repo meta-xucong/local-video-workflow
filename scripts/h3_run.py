@@ -21,7 +21,8 @@ MiniMax H3 会话直控生成脚本
 import json, urllib.request, urllib.error, time, sys, argparse, os, uuid
 from gpu_coordination import COMFY_URL as BASE, TICKET_FILE, open_api
 from gpu_coordination import gpu_submission_fence
-from gpu_handoff import mark_submission_started, mark_submission_terminal, terminal_history_result
+from gpu_handoff import (mark_submission_started, mark_submission_terminal,
+                         terminal_history_result, confirmed_admission_rejection)
 from gpu_render import check_submit, run_render
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WF_PATH = os.path.join(SKILL_DIR, 'assets', 'H3_with_lora_workflow.json')
@@ -364,12 +365,28 @@ def generate(args):
         with gpu_submission_fence():
             check_submit()
             mark_submission_started(pid)
-            with open_api(req, timeout=30) as resp:
-                result = json.loads(resp.read().decode('utf-8'))
-    except urllib.error.HTTPError as e:
-        print(f'\n❌ HTTP {e.code}:')
-        print(e.read().decode('utf-8', errors='replace')[:1500])
-        sys.exit(1 if e.code in (400, 422) else 4)
+            try:
+                with open_api(req, timeout=30) as resp:
+                    result = json.loads(resp.read().decode('utf-8'))
+            except urllib.error.HTTPError as e:
+                # Read and classify while admission is still fenced. A timeout,
+                # malformed body, or server error is never proof of rejection.
+                body = e.read(1024 * 1024 + 1)
+                detail = None
+                if len(body) <= 1024 * 1024:
+                    try:
+                        detail = json.loads(body)
+                    except (ValueError, UnicodeError):
+                        pass
+                rejected = confirmed_admission_rejection(e.code, detail)
+                if rejected:
+                    mark_submission_terminal(pid)
+                print(f'\n❌ HTTP {e.code}:')
+                print(body.decode('utf-8', errors='replace')[:1500])
+                sys.exit(1 if rejected else 4)
+    except (OSError, ValueError) as exc:
+        print(f'❌ 提交响应未确认: {exc}')
+        sys.exit(4)
     if not isinstance(result, dict) or result.get('prompt_id') != pid or 'error' in result:
         print('❌ 提交失败:', json.dumps(result, ensure_ascii=False)[:800])
         sys.exit(4)
