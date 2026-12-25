@@ -559,7 +559,8 @@ def _submit(prompt, *, minimum_free_mib=27_000, fresh_ticket=False, metadata=Non
     from uuid import uuid4
 
     from gpu_coordination import TICKET_FILE, _write_gpu_ticket, gpu_submission_fence
-    from gpu_handoff import mark_submission_started, mark_submission_terminal
+    from gpu_handoff import (mark_submission_started, mark_submission_terminal,
+                             confirmed_admission_rejection)
     from gpu_render import check_submit
 
     prompt_id = str(uuid4())
@@ -585,12 +586,10 @@ def _submit(prompt, *, minimum_free_mib=27_000, fresh_ticket=False, metadata=Non
                 with exc:
                     if exc.code != 400:
                         raise
-                    detail = json.load(exc)
-                error = detail.get('error') if isinstance(detail, dict) else None
-                # The guarded route emits this shape before it inserts a job.
-                if (isinstance(error, dict) and isinstance(error.get('type'), str)
-                        and isinstance(error.get('message'), str)
-                        and isinstance(detail.get('node_errors'), dict) and 'prompt_id' not in detail):
+                    body = exc.read(1024 * 1024 + 1)
+                    detail = json.loads(body) if len(body) <= 1024 * 1024 else None
+                # Only a verified pre-enqueue validation rejection is terminal.
+                if confirmed_admission_rejection(exc.code, detail):
                     mark_submission_terminal(prompt_id)
                     raise ComfyAdmissionError(exc.code, detail) from exc
                 raise

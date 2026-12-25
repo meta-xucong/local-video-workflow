@@ -99,6 +99,16 @@ def mark_submission_started(prompt_id=None):
     tracker.mark_submission_started(prompt_id)
 
 
+def confirmed_admission_rejection(status, detail):
+    """Only recognize the guarded server's pre-enqueue validation response."""
+    error = detail.get('error') if isinstance(detail, dict) else None
+    return (status == 400 and isinstance(error, dict)
+            and error.get('type') == 'prompt_outputs_failed_validation'
+            and isinstance(error.get('message'), str)
+            and isinstance(detail.get('node_errors'), dict)
+            and 'prompt_id' not in detail and 'number' not in detail)
+
+
 def mark_submission_terminal(prompt_id=None):
     tracker = _active.get()
     if tracker is not None:
