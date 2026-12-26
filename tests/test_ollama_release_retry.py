@@ -85,14 +85,33 @@ class ReleaseRetryTests(unittest.TestCase):
         self.stop.assert_not_called()
         self.assertIn('snapshot_current=False', self.errors[0])
 
-    def test_listener_change_or_unknown_aborts_before_retry(self):
-        for changed in (None, {'pid': 43, 'created': '99999'}):
-            with self.subTest(changed=changed):
-                self.identity.side_effect = [self.owner, self.owner, changed]
-                self.unload.reset_mock()
-                self.assertFalse(self.release())
-                self.unload.assert_called_once()
+    def test_unknown_listener_during_poll_aborts_before_retry(self):
+        self.identity.side_effect = [self.owner, self.owner, self.owner, self.owner, None]
+        self.unload.reset_mock()
+        self.assertFalse(self.release())
+        self.unload.assert_called_once()
         self.stop.assert_not_called()
+        self.assertIn('无法确认 Ollama 监听进程身份', self.errors[0])
+
+    def test_restarted_listener_is_revalidated_and_polling_continues(self):
+        # A supervised Ollama may replace its loopback listener while the model
+        # is still resident. The revalidated managed listener is accepted and the
+        # residency poll continues; the restart alone must not abort the release.
+        restarted = {'pid': 43, 'created': '99999'}
+        self.identity.side_effect = [self.owner, self.owner, restarted, restarted, restarted, restarted, restarted, restarted]
+        self.models.side_effect = lambda **_: [] if len(self.sent) >= 2 else ['test-qwen:latest']
+        self.assertTrue(self.release())
+        self.assertEqual(self.sent, [0, 5])
+        self.stop.assert_called_once()
+        self.assertFalse(self.errors)
+
+    def test_unknown_listener_during_poll_aborts_before_retry(self):
+        self.identity.side_effect = [self.owner, self.owner, self.owner, self.owner, None]
+        self.unload.reset_mock()
+        self.assertFalse(self.release())
+        self.unload.assert_called_once()
+        self.stop.assert_not_called()
+        self.assertIn('无法确认 Ollama 监听进程身份', self.errors[0])
 
     def test_unconfirmed_post_is_not_replayed(self):
         self.unload.side_effect = scheduler.SchedulerError('unconfirmed generate')
