@@ -9,6 +9,7 @@ import argparse
 from decimal import Decimal
 from http.client import HTTPException
 import json
+import ntpath
 import os
 import re
 import subprocess
@@ -228,8 +229,12 @@ $started=$p.StartTime.ToUniversalTime().Ticks.ToString()
         exe = listener['exe']
         if os.path.normcase(os.path.normpath(exe)) != os.path.normcase(expected):
             return None
-        if not re.fullmatch(r'(?P<quote>"?)' + re.escape(exe) + r'(?P=quote)\s+serve',
-                            listener['cmd'] or '', re.I):
+        # Parse the executable separately: quoting is required for paths with
+        # whitespace, and no switches or other arguments are permitted.
+        match = re.fullmatch(r'(?:"([^"\r\n]+)"|([^\s"]+))[ \t]+serve',
+                             listener['cmd'] or '', re.I)
+        if (not match or ntpath.normcase(ntpath.normpath(match.group(1) or match.group(2)))
+                != ntpath.normcase(ntpath.normpath(exe))):
             return None
         for item in processes:
             if item['sameUser'] is not True or int(item['created']) <= 0:

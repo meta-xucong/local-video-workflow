@@ -1,3 +1,5 @@
+import json
+import os
 import sys
 import time
 import unittest
@@ -6,6 +8,65 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import vram_scheduler as scheduler
+
+
+class OllamaListenerCommandTests(unittest.TestCase):
+    def snapshot(self, command):
+        local = os.path.abspath(os.path.join('test-user', 'AppData', 'Local'))
+        exe = os.path.join(local, 'Programs', 'Ollama', 'ollama.exe')
+        listener = {'pid': 42, 'ppid': 1, 'exe': exe, 'cmd': command(exe),
+                    'created': '1234567', 'sameUser': True}
+        return {'listener': 42, 'started': '1234567', 'processes': [listener],
+                'localAppData': local}
+
+    def identify(self, snapshot):
+        with patch.object(scheduler, '_ollama_windows_query', return_value=json.dumps(snapshot)):
+            return scheduler._managed_ollama_listener(time.monotonic() + 10)
+
+    def test_equivalent_windows_paths_and_quotes(self):
+        for command in (
+                lambda exe: f'"{exe}" serve',
+                lambda exe: f'"{exe.replace(chr(92), "/")}" serve',
+                lambda exe: f'"{exe.replace(chr(92), "/", 2)}" serve',
+                lambda exe: f'"{exe.replace(chr(92), "/").upper()}" SERVE',
+                lambda exe: f'{exe} serve'):
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.identify(self.snapshot(command)))
+
+    def test_rejects_ambiguous_or_malicious_commands(self):
+        for command in (
+                lambda e: f'"{e}" serve --extra',
+                lambda e: f'"{e}" serve & calc',
+                lambda e: f'"{e}" serve\nmalicious',
+                lambda e: f'"{e} serve',
+                lambda e: f'"{e}"" serve',
+                lambda e: f'"{e}.evil" serve',
+                lambda e: f'"{e}" run',
+                lambda e: f'"{e}" serve ',
+                lambda e: f'"{e}" "serve"'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.identify(self.snapshot(command)))
+
+    def test_space_in_executable_requires_quotes(self):
+        snapshot = self.snapshot(lambda e: f'"{e}" serve')
+        snapshot['localAppData'] = snapshot['localAppData'].replace('test-user', 'test user')
+        listener = snapshot['processes'][0]
+        listener['exe'] = listener['exe'].replace('test-user', 'test user')
+        listener['cmd'] = f'"{listener["exe"]}" serve'
+        self.assertIsNotNone(self.identify(snapshot))
+        listener['cmd'] = f'{listener["exe"]} serve'
+        self.assertIsNone(self.identify(snapshot))
+
+    def test_other_identity_checks_remain_enforced(self):
+        snapshot = self.snapshot(lambda e: f'"{e}" serve')
+        for field, value in (('sameUser', False), ('created', '0'),
+                             ('exe', os.path.abspath('foreign.exe'))):
+            with self.subTest(field=field):
+                modified = {**snapshot, 'processes': [{**snapshot['processes'][0], field: value}]}
+                self.assertIsNone(self.identify(modified))
+        worker = {'pid': 43, 'ppid': 99, 'exe': snapshot['processes'][0]['exe'],
+                  'cmd': '', 'created': '1234568', 'sameUser': True}
+        self.assertIsNone(self.identify({**snapshot, 'processes': snapshot['processes'] + [worker]}))
 
 
 class OllamaShutdownTests(unittest.TestCase):
