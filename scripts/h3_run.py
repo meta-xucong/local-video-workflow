@@ -168,6 +168,16 @@ def apply_images(prompt, args, obj_info):
     if args.last_frame:
         anchor_specs.append((args.last_frame, None))  # None = 视频末帧
     anchor_specs += args.keyframe
+    # 几何锚定: first/last_frame 同时直连进 ImageToVideo 的 first_frame/last_frame
+    # 输入 (节点源码: "geometry anchor: plain stretch to canvas" + 进 clip.tokenize
+    # 的 images)。AddGuide 只是弱条件引导, 模型可无视它重建镜头; 直连几何锚定后
+    # 首帧/尾帧成为 latent 的硬约束, 段内不再 zoom-out 重建宽景/换脸。
+    # 仅 ImageToVideo 模式有效 (ref 模式下 ImageToVideo 被删除, 跳过)。
+    if not refs:
+        if args.first_frame:
+            h['first_frame'] = load(args.first_frame)
+        if args.last_frame:
+            h['last_frame'] = load(args.last_frame)
     if refs:
         if len(refs) > 9:
             raise ValueError('参考图最多 9 张')
