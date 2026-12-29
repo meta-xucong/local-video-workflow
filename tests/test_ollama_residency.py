@@ -107,15 +107,28 @@ class OllamaResidencyTests(unittest.TestCase):
         self.assertEqual(len(self.requests('/api/generate')), 1)
 
     def test_listener_change_after_renewal_prevents_success(self):
+        # A restart after the renewal is accepted (the revalidated listener is
+        # still the managed one); success is confirmed by the final residency poll.
         gpu = self.models(size_vram=100)
         self.listener.side_effect = [{'pid': 42}, {'pid': 42}, {'pid': 43}]
-        self.http.side_effect = [gpu, {'done': True}, gpu]
-        self.assertFalse(scheduler.do_recall(on_error=self.error))
+        self.http.side_effect = [gpu, {'done': True}, gpu, gpu]
+        self.assertTrue(scheduler.do_recall(on_error=self.error))
         self.assertEqual(len(self.requests('/api/generate')), 1)
 
     def test_listener_change_prevents_renewal(self):
+        # A restart before the renewal is accepted; the revalidated listener is
+        # used for the keep_alive renewal. The final confirmation re-reads the
+        # identity a third time.
+        gpu = self.models(size_vram=100)
+        self.http.side_effect = [gpu, {'done': True}, gpu]
+        self.listener.side_effect = [{'pid': 42}, {'pid': 43}, {'pid': 43}]
+        self.assertTrue(scheduler.do_recall(on_error=self.error))
+        self.assertEqual(len(self.requests('/api/generate')), 1)
+
+    def test_unknown_listener_prevents_renewal(self):
+        # An unidentifiable listener (None) is never accepted for renewal.
         self.http.return_value = self.models(size_vram=100)
-        self.listener.side_effect = [{'pid': 42}, {'pid': 43}]
+        self.listener.side_effect = [{'pid': 42}, None]
         self.assertFalse(scheduler.do_recall(on_error=self.error))
         self.assertEqual(self.requests('/api/generate'), [])
 

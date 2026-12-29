@@ -9,6 +9,7 @@ import argparse
 from decimal import Decimal
 from http.client import HTTPException
 import json
+import ntpath
 import os
 import re
 import subprocess
@@ -228,8 +229,12 @@ $started=$p.StartTime.ToUniversalTime().Ticks.ToString()
         exe = listener['exe']
         if os.path.normcase(os.path.normpath(exe)) != os.path.normcase(expected):
             return None
-        if not re.fullmatch(r'(?P<quote>"?)' + re.escape(exe) + r'(?P=quote)\s+serve',
-                            listener['cmd'] or '', re.I):
+        # Parse the executable separately: quoting is required for paths with
+        # whitespace, and no switches or other arguments are permitted.
+        match = re.fullmatch(r'(?:"([^"\r\n]+)"|([^\s"]+))[ \t]+serve',
+                             listener['cmd'] or '', re.I)
+        if (not match or ntpath.normcase(ntpath.normpath(match.group(1) or match.group(2)))
+                != ntpath.normcase(ntpath.normpath(exe))):
             return None
         for item in processes:
             if item['sameUser'] is not True or int(item['created']) <= 0:
@@ -249,12 +254,16 @@ def _stop_ollama_after_release(listener, deadline):
         raise SchedulerError('停止前 Ollama 驻留列表已变化')
     # A worker can exit between the CIM snapshot and its owner query.
     # Retry identity reads while the original listener is still plausible.
-    for _ in range(3):
+    for _ in range(6):
         current = _managed_ollama_listener(deadline)
-        if current == listener:
-            break
         if current is not None:
-            raise SchedulerError('停止前 Ollama 监听进程身份已变化')
+            # Ollama may be supervised and restart its loopback listener while
+            # unloading a model. _managed_ollama_listener has already proved the
+            # replacement is the sole, same-user, managed listener, so refresh
+            # the identity instead of treating a legitimate restart as a foreign
+            # process. The current PID is the one that must be stopped.
+            listener = current
+            break
         _pause(deadline, 0.5)
     else:
         raise SchedulerError('停止前无法验证 Ollama 监听进程身份')
@@ -355,8 +364,13 @@ def do_release(*, on_error=None):
                     raise SchedulerError(f'Ollama 服务退出后物理显存空余不足/未知 ({free} MiB)')
                 print(f'[release] 已确认 {OLLAMA_MODEL} 卸载、Ollama 服务退出，显存空余 {free} MiB')
                 return True
-            if _managed_ollama_listener(deadline) != listener:
-                raise SchedulerError('卸载轮询期间 Ollama 监听进程身份未知或已变化')
+            current_listener = _managed_ollama_listener(deadline)
+            if current_listener is None:
+                raise SchedulerError('卸载轮询期间无法确认 Ollama 监听进程身份')
+            # A managed Ollama restart can replace the PID while /api/ps still
+            # reports the target model. Accept only the newly revalidated managed
+            # listener and continue polling its residency; reject ambiguity.
+            listener = current_listener
             if time.monotonic() >= next_unload:
                 _remaining(deadline, API_TIMEOUT)
                 # A completing request can renew residency after our first unload.
@@ -512,8 +526,10 @@ def do_recall(keep=None, *, on_error=None):
             if free is None or free < 3000:
                 raise SchedulerError(f'{OLLAMA_MODEL} 已列为驻留但物理显存状态异常 ({free} MiB)')
         _require_comfy_offline()
-        if _managed_ollama_listener(deadline) != listener:
-            raise SchedulerError('Ollama 监听进程已变化，拒绝加载或续租')
+        current_listener = _managed_ollama_listener(deadline)
+        if current_listener is None:
+            raise SchedulerError('无法确认受管 Ollama 监听进程，拒绝加载或续租')
+        listener = current_listener
         # An empty /api/generate request refreshes keep_alive even for a loaded model.
         _set_residence(keep, deadline)
         while True:
@@ -528,8 +544,8 @@ def do_recall(keep=None, *, on_error=None):
         if free is None or free < 3000:
             raise SchedulerError(f'{OLLAMA_MODEL} 已列为驻留但物理显存状态异常 ({free} MiB)')
         _require_comfy_offline()
-        if _managed_ollama_listener(deadline) != listener:
-            raise SchedulerError('Ollama 监听进程已变化，无法确认回召结果')
+        if _managed_ollama_listener(deadline) is None:
+            raise SchedulerError('无法确认受管 Ollama 监听进程，无法确认回召结果')
         print(f'[recall] 已确认 {OLLAMA_MODEL} GPU 驻留 (size_vram={resident_vram} 字节)，'
               f'ComfyUI 离线，空余显存 {free} MiB')
         return True
